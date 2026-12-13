@@ -1,0 +1,6 @@
+# Raw phone photos of the source documents (about 5 GB). They stay on this machine only.
+G1_Images/
+G1B_ablation_Images_2_docs/
+
+.DS_Store
+__MACOSX/

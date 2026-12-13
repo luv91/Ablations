@@ -1,0 +1,109 @@
+\section{What to do with your GPUs}
+\label{sec:decide}
+
+This section turns the results into advice for a reader with a different model or a different number of
+GPUs. It has three parts: the order of work, a decision table, and a memory check for other models.
+
+\subsection{The order of work}
+
+Figure~\ref{fig:flow} gives the steps in the order we recommend, with what each step gave in our case. The
+order has reasons. Memory is settled first, because it is a hard limit. Execution is tuned before precision
+is changed, because changes of execution cost no accuracy. And accuracy is checked after every change, and
+not once at the end, so that a loss can be traced to the change that caused it.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  stepbox/.style={draw=black!45,rounded corners=2pt,fill=black!4,align=left,text width=6.5cm,inner sep=4.5pt,minimum height=0.9cm},
+  decbox/.style={draw=black!45,rounded corners=2pt,fill=blue!8,align=left,text width=6.5cm,inner sep=4.5pt,minimum height=0.9cm},
+  note/.style={align=left,text width=5.75cm,inner sep=2pt,text=black!75},
+  arr/.style={-{Stealth[length=5pt]},draw=black!60,line width=0.6pt},
+  node distance=0.34cm]
+\node[stepbox] (s1) {\textbf{1. Write down the workload.} Longest prompt, answer length, requests at a time, and the accuracy you must keep.};
+\node[decbox,below=of s1] (s2) {\textbf{2. Does it fit with 16-bit weights?} Weights per GPU + cache for the longest prompt + other memory must stay below the usable memory, on every GPU (Eq.~\ref{eq:gmin}).};
+\node[stepbox,below=of s2] (s3) {\textbf{3. Make all GPUs work on every token.} Use tensor parallelism. Use a pipeline only if the exact output of the old runner is required.};
+\node[stepbox,below=of s3] (s4) {\textbf{4. Find the phase that takes the time} (Eq.~\ref{eq:e2e}). Mostly prefill: raise the chunk size until the gain is below 5\% or the longest prompt stops fitting. Mostly decode: keep CUDA graphs on, keep CPU work out of the token loop, decode several sequences together.};
+\node[decbox,below=of s4] (s5) {\textbf{5. Check accuracy after each change.} Every category at 0.99 of the reference or more, and correct$\rightarrow$wrong on at most 2\% of the items (Eq.~\ref{eq:gate}). If the check fails, undo the change.};
+\node[stepbox,below=of s5] (s6) {\textbf{6. More requests per hour.} Add replicas when there is another node. Run requests together only where one request leaves GPUs idle (Eq.~\ref{eq:batching}).};
+\node[stepbox,below=of s6] (s7) {\textbf{7. Longer prompts.} Read the cache capacity from the engine. Set attention budgets as a share of the prompt (Eq.~\ref{eq:budget}).};
+\foreach \a/\b in {s1/s2,s2/s3,s3/s4,s4/s5,s5/s6,s6/s7} \draw[arr] (\a) -- (\b);
+\node[note,right=0.4cm of s1] {128K to 256K prompts, answers of about 43 tokens, one request at a time, 0.99 in every category.};
+\node[note,right=0.4cm of s2] {$28.7+6.6+0.7=36.0\le39.5$~GiB on 8 GPUs: yes. On 4 GPUs the weights alone are 58.2~GiB: no.};
+\node[note,right=0.4cm of s3] {105.9 s $\rightarrow$ 11.05 s (9.77\x). Pipeline: 43.8 s with identical output.};
+\node[note,right=0.4cm of s4] {96\% of the request was prefill. Chunk size 2K $\rightarrow$ 16K: 11.05 s $\rightarrow$ 7.23 s. With 32K, a 256K prompt did not fit.};
+\node[note,right=0.4cm of s5] {Chunk size: 0 of 1,008 answers lost. Int4: QA ratio 0.953, undone. FP8 on two replicas: QA ratio 0.984, undone.};
+\node[note,right=0.4cm of s6] {Second node: 1.88\x. Four 128K requests at a time: 321 against 329 requests per hour.};
+\node[note,right=0.4cm of s7] {256K: 19.83 s, capacity 338,250 tokens. Fixed budget of 1,024 tokens: $-22.5$ points.};
+\draw[arr] (s2.west) -- ++(-0.45,0) |- (s5.west);
+\node[font=\sffamily\scriptsize,align=right,text width=2.05cm,anchor=east,text=black!75] at ($(s3.west)+(-0.55,-0.45)$)
+  {no: fewer bits, more GPUs or a smaller model, then check accuracy};
+\end{tikzpicture}
+\caption{\textbf{The order of work.} Left: the steps. Right: what each step gave in this study. Shaded boxes
+are checks. The arrow on the left is the path when 16-bit weights do not fit: lower precision is then
+necessary, and the accuracy check is the first thing to run after it.}
+\label{fig:flow}
+\end{figure}
+
+\subsection{The decision table}
+
+Table~\ref{tab:decide} is for a reader who starts from a constraint. Each row names a situation, the limit
+that decides in it, what to do, what that choice gave in our study, and how strong the accuracy evidence
+is. ``Not tested'' means that the calculation allows it and we did not run it.
+
+\begin{table}[p]
+\centering\footnotesize
+\renewcommand{\arraystretch}{1.3}
+\caption{Decisions supported by this case study, for a 122B MoE model on 40~GB GPUs. The table does not rank
+engines or hardware.}
+\label{tab:decide}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{2.45cm}>{\raggedright\arraybackslash}p{1.6cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{4.1cm}@{}}
+\toprule
+If you have\ldots & Deciding limit & What to do, and what it gave here & Accuracy evidence \\
+\midrule
+One 40~GB GPU & memory & The model cannot be loaded: even with 4 bits the weights are 58 to 65~GiB. Use a
+smaller model (Figure~\ref{fig:fitgrid}) or more GPUs. & none needed \\
+Two 40~GB GPUs & memory & Only 4-bit weights could fit on paper (29 to 33~GiB per GPU, which leaves 7 to
+10~GiB). Not tested. & Int4 failed the accuracy check on eight GPUs: QA ratio 0.953, 3 answers lost of 360 \\
+Four 40~GB GPUs & memory & 8-bit weights fit (29.1~GiB per GPU). FP8 on four GPUs ran with 128K prompts:
+19.87~s per request. 256K not tested. & failed the accuracy check: QA ratio 0.984, 2 answers lost of 360 \\
+Eight GPUs, prompts up to 256K & time & BF16, tensor parallelism, 16K chunks (\cfg{TP8-16K}): 7.23~s at 128K,
+19.83~s at 256K, 14.89\x\ faster than the baseline. & 0 lost of 1,008 against 2K chunks, which matched the
+baseline's score on 60 items\pre \\
+Eight GPUs, prompts up to 135K, short answers & time & TP4\x PP2: 0.950\x\ the time of \cfg{TP8-16K}, 534.5
+requests per hour. Calculated to be slower for answers above about 360 tokens. & 0 lost of 360 \\
+A need for the exact output of the old runner & accuracy & Run the layer split as a pipeline: 2.37\x\ at
+128K (2.22\x\ on full item time), 4.20\x\ on the 32K operational run. & identical tokens on 60 of 60 \\
+Many answers per prompt (decode-heavy work) & time & Decode several sequences together and keep CPU work
+out of the token loop: decode step 161 $\rightarrow$ 54~ms. & identical tokens on 17 of 17\pre \\
+A second node & throughput & Run a second replica: 955.6 against 507.4 requests per hour (1.88\x), same
+latency. & identical tokens on 60 of 60 \\
+Many long prompts to hold at once & memory & Lower precision gives cache: 4.7\x\ the tokens with FP8
+weights, 2.4\x\ with an FP8 cache, at 1.6\x\ and 2.1\x\ the request time. Not tested under load. & FP8
+weights, text layers: 1 lost of 360, passes; FP8 cache: 0 lost \\
+Prompts above 128K with sparse attention & accuracy & Set the budget as a share of the prompt: $T/32$ lost
+nothing at 256K. A fixed 1,024 tokens lost 22.5 points. & two retrieval tasks, 80 items at 256K \\
+\midrule
+\multicolumn{4}{@{}l}{\textit{What our results say not to rely on}} \\
+Running long prompts together & & Four at a time gave 321 against 329 requests per hour and 4\x\ the
+wait. & \\
+FP8 for speed on an A100 & & 8.3\% slower: this GPU has no FP8 arithmetic. & \\
+Peak memory and \texttt{nvidia-smi} & & Peak memory is the same in every run. The utilization reading was
+91\% while 3\% of the time was computation. & \\
+Comparing engines at different chunk sizes & & An 18\% gap between two engines disappeared at equal chunk
+size. & \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Other models on the same hardware}
+
+The memory calculation of Step~1 can be repeated for other models. Figure~\ref{fig:fitgrid} does this for
+four more models, with 39.5\pre~GiB usable per GPU and one 256K prompt. Three cells are measured: two for
+the 122B model and one for Llama-4-Scout. The other cells are estimates and are marked as such. The pattern
+is the one that Eq.~\eqref{eq:gmin} predicts. A 9B model fits on one GPU. A 35B MoE model fits on one GPU
+only with 4-bit weights. The three models above 100B need all eight GPUs in BF16.
+
+\figw{fig_fit_grid}{\textbf{Which model fits on which hardware.} Dark cells were measured in this study.
+Light cells are estimates from the memory calculation and were not run. The first column gives the weights,
+the second the estimated need per GPU for one 256K prompt.}{fitgrid}

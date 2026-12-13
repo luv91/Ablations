@@ -1,0 +1,91 @@
+\section{Step 4: Which engine settings matter?}
+\label{sec:engine}
+\stepbar{4}
+
+\cfg{TP8-2K} answers a 128K request in 11.05~s: 10.60~s until the first token, then 9.9~ms for every further
+token. vLLM reaches this with several settings that are on by default. This step asks which of them the
+speed depends on. The answer tells us which settings must never be turned off, and where the remaining time
+is. We changed four settings, one at a time:
+
+\begin{itemize}[itemsep=0.15em]
+\item \textbf{CUDA graphs} (on by default). The engine records all GPU kernels of one model step once, and
+later replays them with a single launch. We turned this off.
+\item \textbf{Attention kernel.} The default is FlashAttention~\cite{flashattention}. We replaced it with the
+engine's other implementation, which is written in Triton, a language for GPU kernels.
+\item \textbf{\texttt{torch.compile}} (on by default). The PyTorch compiler for model code. We turned it off.
+\item \textbf{MoE kernel tuning.} The kernel that multiplies by the expert weights has tile sizes that can
+be tuned for a GPU type. We tried a set tuned for the A100.
+\end{itemize}
+
+\subsection{Why kernel launches can dominate a decode step}
+
+Step~2 showed that on the baseline the gaps between kernels took as much time as the kernels. The reason is
+that a decode step consists of many small kernels, and the CPU has to launch each one. If a step has $n_k$
+kernels and one launch costs $t_{\ell}$,
+\begin{equation}
+t_{\text{step}} \;\approx\; t_{\text{compute}} \;+\; n_k\,t_{\ell} .
+\label{eq:launch}
+\end{equation}
+This is our own simple model of the effect. The effect itself is well documented: deep-learning workloads
+launch hundreds to thousands of short kernels, and the cost of launching them from the CPU can become the
+bottleneck~\cite{pytorch_cudagraphs,pygraph}. CUDA graphs remove most of the second term, because the whole
+step is launched once (Figure~\ref{fig:kernels}).
+
+\figw{fig_schem_kernels}{\textbf{What CUDA graphs change in a decode step} (Eq.~\ref{eq:launch}). Without
+them, every kernel waits for its own launch. With them, the recorded step is launched once. The two times
+are our measurements.}{kernels}
+
+\begin{example}
+With CUDA graphs off, a decode step took 97.0~ms instead of 9.9~ms, so 87~ms were added. If
+one launch costs about 27~\textmu s, as in Step~2, then 87~ms correspond to roughly 3,200 launches per step.
+We did not count the kernels, so this is only a check that the size of the effect is plausible.
+\end{example}
+
+\subsection{What we measured}
+
+Two of the four settings matter, and they act on different phases (Figures~\ref{fig:toggles}
+and~\ref{fig:togglephase}).
+
+\begin{itemize}[itemsep=0.15em]
+\item \textbf{CUDA graphs off:} the first token came no later (10.45~s against 10.60~s), but every later
+token was 9.8\x\ slower (97.0~ms against 9.9~ms). The request took 1.349\x\ the time.
+\item \textbf{Triton attention:} both phases were slower. The first token came after 16.6~s instead of
+10.6~s, and a later token took 18.6~ms instead of 9.9~ms. The request took 1.575\x\ the time.
+\item \textbf{\texttt{torch.compile} off:} no change (1.004\x).
+\item \textbf{Tuned MoE kernel:} 4.1\% faster (0.959\x), but the interval reaches 1.002 and the gain is
+below our 5\% threshold. We did not keep it.
+\end{itemize}
+
+\figw{fig_engine_toggles}{\textbf{Four engine settings, each against \cfg{TP8-2K}} on the same 20 items.
+Bars are paired time ratios (Eq.~\ref{eq:ratio}) with 95\% intervals. Above 1 is slower.}{toggles}
+
+\figw{fig_toggle_phase}{\textbf{Which phase each setting acts on.} Time to first token and time per output
+token, each as a ratio to \cfg{TP8-2K}, with the absolute change in brackets.}{togglephase}
+
+\paragraph{Accuracy check.}
+None of the four changes turned a correct answer into a wrong one on a screen of 180 items. This is what we
+expected, because these settings change how the computation is executed and leave the weights as they are.
+
+\begin{card}{Ablation B: engine settings}
+\begin{cardrows}
+Question & Which default settings of the engine does the speed depend on? \\
+We changed & One setting at a time: CUDA graphs off; attention kernel from FlashAttention to Triton;
+\texttt{torch.compile} off; MoE kernel tile sizes tuned for the A100. \\
+Kept fixed & vLLM, tensor parallelism over 8 GPUs, BF16, 2K chunks, the same 20 timing items and 180
+accuracy items. \\
+Expected & Decode consists of many small kernels, so launches should matter there
+(Eq.~\ref{eq:launch}). Prefill at 128K spends much of its time in attention, so the attention kernel should
+matter there. \\
+Measured & CUDA graphs off: 1.349\x\ [1.092, 1.448]. Triton attention: 1.575\x\ [1.569, 1.579].
+\texttt{torch.compile} off: 1.004\x\ [0.996, 1.010]. Tuned MoE kernel: 0.959\x\ [0.943, 1.002]. \\
+Accuracy & No \rtw\ change in any of the four (180 items each). \\
+Decision & Keep the defaults. Do not adopt the tuned MoE kernel. \\
+\end{cardrows}
+\end{card}
+
+\begin{takeaway}{Step 4, answer.}
+Two defaults carry the speed: CUDA graphs for decode, and the FlashAttention kernel for both phases. They
+must stay on. The other two settings make no measurable difference.
+\textbf{Next.} Of the 11.05~s, 10.60~s are prefill. The next lever has to act on prefill, and the
+setting that controls it is the prefill chunk size (Step~5).
+\end{takeaway}

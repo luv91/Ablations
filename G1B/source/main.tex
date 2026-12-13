@@ -1,0 +1,151 @@
+\documentclass[11pt]{article}
+\usepackage[letterpaper,margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs,tabularx,array,longtable}
+\usepackage[font=small,labelfont=bf,skip=4pt]{caption}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{float}
+\usepackage[section]{placeins}
+\usepackage[most]{tcolorbox}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,shapes.geometric,calc}
+\usepackage[colorlinks=true,linkcolor=blue!45!black,citecolor=blue!45!black,urlcolor=blue!45!black]{hyperref}
+\usepackage{xurl}
+\hypersetup{pdftitle={Big Model, Fixed GPUs: How to Make It Fit, Make It Fast, and Keep It Accurate}}
+\usepackage{fancyhdr}
+
+% ---------- layout ----------
+\setlength{\parskip}{0.45em}
+\setlength{\parindent}{0pt}
+\setlist{itemsep=0.15em,topsep=0.25em,leftmargin=1.4em}
+\renewcommand{\topfraction}{0.92}
+\renewcommand{\bottomfraction}{0.85}
+\renewcommand{\textfraction}{0.06}
+\renewcommand{\floatpagefraction}{0.8}
+\setcounter{topnumber}{3}\setcounter{bottomnumber}{2}\setcounter{totalnumber}{4}
+\setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
+\setlength{\intextsep}{9pt plus 2pt minus 2pt}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small Big Model, Fixed GPUs}
+\fancyhead[R]{\small Fit, fast, accurate: an ablation study}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+\setlength{\headheight}{14pt}
+
+% ---------- macros ----------
+\newcommand{\x}{\ensuremath{\times}}
+\newcommand{\pre}{\textsuperscript{\dag}}                 % preliminary measurement
+\newcommand{\cfg}[1]{\textsf{#1}}                         % configuration name
+\newcommand{\rtw}{correct\,$\rightarrow$\,wrong}
+\newcommand{\wtr}{wrong\,$\rightarrow$\,correct}
+\newcommand{\Nact}{N_{\mathrm{act}}}
+\newcommand{\Ntot}{N_{\mathrm{tot}}}
+\newcommand{\figw}[3]{%
+  \begin{figure}[!htb]\centering
+  \includegraphics[width=\linewidth]{figs/#1}
+  \caption{#2}\label{fig:#3}
+  \end{figure}}
+
+\definecolor{cardframe}{gray}{0.62}
+\definecolor{cardback}{gray}{0.975}
+\definecolor{cardtitle}{gray}{0.90}
+\definecolor{exback}{RGB}{242,247,253}
+\definecolor{exframe}{RGB}{37,125,224}
+\definecolor{takeback}{RGB}{247,247,247}
+
+% ablation summary card
+\newtcolorbox{card}[1]{enhanced,colback=cardback,colframe=cardframe,boxrule=0.5pt,arc=2pt,
+  left=6pt,right=6pt,top=4pt,bottom=4pt,fonttitle=\bfseries\small,coltitle=black,colbacktitle=cardtitle,
+  title={#1},before skip=8pt,after skip=8pt}
+\newenvironment{cardrows}{\small\renewcommand{\arraystretch}{1.25}%
+  \tabularx{\linewidth}{@{}>{\bfseries\raggedright\arraybackslash}p{2.05cm}>{\raggedright\arraybackslash}X@{}}}%
+  {\endtabularx}
+% plain titled box
+\newtcolorbox{notebox}[2][]{enhanced,colback=white,colframe=cardframe,boxrule=0.5pt,arc=2pt,
+  left=7pt,right=7pt,top=5pt,bottom=5pt,fonttitle=\bfseries\small,coltitle=black,colbacktitle=cardtitle,
+  title={#2},before skip=8pt,after skip=8pt,#1}
+% worked example: a formula applied to our numbers
+\newtcolorbox{example}[1][]{enhanced,colback=exback,colframe=exback,borderline west={2pt}{0pt}{exframe},
+  boxrule=0pt,arc=0pt,left=9pt,right=7pt,top=4pt,bottom=4pt,before skip=7pt,after skip=7pt,
+  fontupper=\small,before upper={\textbf{Worked example#1.}\ }}
+% takeaway: the answer of a step and the reason for the next one
+\newtcolorbox{takeawaybox}[1]{enhanced,colback=takeback,colframe=black!55,boxrule=0.5pt,arc=2pt,
+  left=7pt,right=7pt,top=4pt,bottom=4pt,before skip=8pt,after skip=8pt,fontupper=\small,
+  before upper={\textbf{#1}\ }}
+\newenvironment{takeaway}[1]{\FloatBarrier\begin{takeawaybox}{#1}}{\end{takeawaybox}}
+% small labels used in the lever map
+\newtcbox{\goodchip}{on line,arc=2pt,colback=green!9!white,colframe=green!40!black,boxrule=0.4pt,
+  left=2pt,right=2pt,top=0.6pt,bottom=0.6pt,fontupper=\sffamily\scriptsize}
+\newtcbox{\costchip}{on line,arc=2pt,colback=red!7!white,colframe=red!55!black,boxrule=0.4pt,
+  left=2pt,right=2pt,top=0.6pt,bottom=0.6pt,fontupper=\sffamily\scriptsize}
+\newtcbox{\nonechip}{on line,arc=2pt,colback=black!4,colframe=black!35,boxrule=0.4pt,
+  left=2pt,right=2pt,top=0.6pt,bottom=0.6pt,fontupper=\sffamily\scriptsize}
+
+% the eight steps as a strip, with the current one filled; placed under each step heading
+\makeatletter
+\newcommand{\stepbar}[1]{%
+  \par\nobreak\noindent\begin{tikzpicture}[font=\sffamily\scriptsize]
+  \foreach \i/\name in {1/Fit,2/Why slow,3/All GPUs,4/Engine,5/Chunk size,6/Precision,7/Context,8/Scale}{
+    \ifnum\i=#1
+      \node[draw=black!75,fill=black!75,text=white,rounded corners=1.5pt,minimum height=0.42cm,
+            minimum width=1.93cm,inner sep=1pt] at (\i*2.04,0) {\i\ \ \name};
+    \else\ifnum\i<#1
+      \node[draw=black!25,fill=black!10,text=black!70,rounded corners=1.5pt,minimum height=0.42cm,
+            minimum width=1.93cm,inner sep=1pt] at (\i*2.04,0) {\i\ \ \name};
+    \else
+      \node[draw=black!25,fill=white,text=black!55,rounded corners=1.5pt,minimum height=0.42cm,
+            minimum width=1.93cm,inner sep=1pt] at (\i*2.04,0) {\i\ \ \name};
+    \fi\fi}
+  \end{tikzpicture}\par\nobreak\vspace{0.15em}\@afterheading}
+\makeatother
+
+\title{\vspace{-1.2em}\textbf{Big Model, Fixed GPUs:\\ How to Make It Fit, Make It Fast,\\ and Keep It Accurate}\\[0.5em]
+\large A step-by-step ablation study of a 122B mixture-of-experts model on eight A100 40GB GPUs}
+\author{Anonymous Author(s)}
+\date{}
+
+\begin{document}
+\maketitle
+\thispagestyle{fancy}
+\vspace{-1.6em}
+
+\begin{abstract}
+\noindent
+Compute is usually fixed, and models keep getting larger. How should a model that is larger than any single
+GPU be run so that it fits in memory, generates output as fast as possible, and loses as little accuracy as
+possible? We answer this for one case: Qwen3.5-122B-A10B, a 122B-parameter mixture-of-experts model, on eight
+NVIDIA A100 40GB GPUs, with prompts of 32K to 256K tokens. In 28 experiments we change six kinds of settings
+and measure memory, speed, and accuracy on the RULER benchmark. With 16-bit weights the model fits only on
+all eight GPUs. Run in the
+default way, a request with a 128K-token prompt takes 105.9~s. Using all eight GPUs for every token and
+reading the prompt in larger chunks brings this to 7.23~s, about 15\x\ faster, with the same weights. The
+last step lost no correct answer on 1,008 test items. Storing the weights in 8 or 4 bits freed memory, but it
+gave at most a 9.5\% speedup and turned some correct answers into wrong ones. We end with a step-by-step
+procedure and a decision table for 1 to 16 GPUs.
+\end{abstract}
+
+\input{sec/s01_intro}
+\input{sec/s02_problem}
+\input{sec/s02b_method}
+\input{sec/s03_fit}
+\input{sec/s04_slow}
+\input{sec/s05_parallel}
+\input{sec/s06_engine}
+\input{sec/s07_chunk}
+\input{sec/s08_precision}
+\input{sec/s09_context}
+\input{sec/s10_scale}
+\input{sec/s11_pareto}
+\input{sec/s12_decide}
+\input{sec/s13_related}
+\input{sec/refs}
+\appendix
+\input{sec/appendix}
+
+\end{document}

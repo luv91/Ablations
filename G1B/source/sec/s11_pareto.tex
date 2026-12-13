@@ -1,0 +1,84 @@
+\section{All results in one place}
+\label{sec:pareto}
+
+The eight steps tested the levers one after another. This section puts the results side by side: first every
+change against its reference, then the trade-offs between two goals at a time.
+
+\subsection{Every change against its reference}
+
+Figure~\ref{fig:ledger_all} lists each change with its paired time ratio and its accuracy check. Two
+patterns are visible.
+
+\begin{itemize}[itemsep=0.15em]
+\item \textbf{The gains without an accuracy cost came from execution.} Two changes made a request at least
+5\% faster and kept accuracy: the chunk size and the TP4\x PP2 split. Neither touches the weights.
+\item \textbf{The accuracy losses came from precision.} The only changes that lost correct answers were the
+three that lowered the precision of the weights. Two of them failed the accuracy check.
+\end{itemize}
+
+\figw{fig_lever_ledger}{\textbf{Every change against its own reference,} on the same items, sorted by time
+ratio. The reference is \cfg{TP8-2K} or \cfg{TP8-16K}, as given in brackets. Blue is faster and red is
+slower. The right column gives the number of answers that went from correct to wrong.}{ledger_all}
+
+\subsection{Trade-offs between two goals}
+
+Some configurations are better on one goal and worse on another. A standard way to show such a trade-off is
+the \emph{Pareto front}. For two goals, a configuration is on the front if no other configuration is at
+least as good on both goals and better on one. The front is the set of reasonable choices: for every
+configuration that is not on it, another one is better on both goals. NVIDIA's benchmarking guide presents
+throughput against latency in this way~\cite{nvidia_nim_bench}.
+
+We compute each front over the configurations that pass the accuracy check, and we draw the ones that fail
+it with a separate marker. The fronts use medians. Differences of a few percent between neighbouring points
+are within the noise of medians from separate runs; for such small differences the paired ratios of
+Figure~\ref{fig:ledger_all} are the better evidence.
+
+\paragraph{Time to first token against decode speed.}
+The two phases of a request can be traded against each other (Figure~\ref{fig:pareto_ttft}). Each lever
+moves a configuration in its own direction. A larger chunk gives an earlier first token at the same decode
+speed (\cfg{TP8-2K} to \cfg{TP8-16K}). TP4\x PP2 and expert parallelism give an earlier first token and a
+slower decode. The front turns a corner at \cfg{TP8-16K}. To the right of the corner it is nearly flat:
+SGLang with 4K chunks and the FP8 KV cache decode 0.5 and 4.5 tokens per second faster, but their first
+token comes 1.3~s and 7.7~s later. So \cfg{TP8-16K} is the choice unless only one of the two phases matters.
+
+\figw{fig_pareto_ttft_decode}{\textbf{Time to first token against decode speed,} 128K prompts. Better is to
+the left and up. The blue line is the Pareto front. Decode speeds of 101 to 102 tokens per second cannot be
+told apart in our data.}{pareto_ttft}
+
+\paragraph{Request time against accuracy.}
+This is the pair of goals where a trade-off is usually expected: give up a little accuracy and get speed. In
+our results there is no such trade-off (Figure~\ref{fig:pareto_acc}). All nine configurations with 16-bit
+weights keep every category at 1.000, and the fastest configurations are among them. The three
+configurations with lower-precision weights are all slower than \cfg{TP8-16K}, and two of them fail the
+accuracy check. One caveat applies: the Int4 run used 2K chunks, and we have no Int4 run with 16K chunks.
+
+\figw{fig_pareto_accuracy}{\textbf{Request time against accuracy.} Better is to the left and up. Each point
+is one configuration. The vertical position is its lowest category ratio, from its own accuracy screen of
+180 or 360 items.}{pareto_acc}
+
+\paragraph{Request time against cache capacity.}
+Here the trade-off is real (Figure~\ref{fig:pareto_cap}). Along the front, from TP4\x PP2 to \cfg{TP8-16K} to
+FP8 weights, the cache capacity grows from 144,704 to 338,250 to 1,581,320 tokens, and the request time
+grows from 6.89~s to 7.23~s to 11.85~s. Int4 weights would extend the front to 2.17 million tokens at
+9.79~s, but they fail the accuracy check. Which point is right depends on how many long prompts have to be
+held at the same time. For one request at a time, capacity above 262,144 tokens is not used.
+
+\figw{fig_pareto_capacity}{\textbf{Request time against cache capacity}\pre. Better is to the left and up.
+This is the only pair of goals where lower precision reaches the front: FP8 weights hold 4.7\x\ the tokens
+of \cfg{TP8-16K} at 1.6\x\ its request time.}{pareto_cap}
+
+\paragraph{Cost.}
+With one request at a time, the cheapest configuration is also the fastest one
+(Eq.~\ref{eq:throughput}). The tuned configuration costs 15.8 GPU-hours per 1,000 requests with 128K prompts
+(Figure~\ref{fig:gpuh}). The two Hugging Face runners are far outside this chart, at 235.9 and 106.1
+GPU-hours.
+
+\figw{fig_gpu_hours}{\textbf{GPU-hours per 1,000 requests with 128K prompts.} A cross marks a configuration
+that fails the accuracy check. Two replicas cost slightly more per request than one node (16.7 against
+15.8), because the scaling was 1.88\x\ and not 2\x.}{gpuh}
+
+\begin{takeaway}{Summary of the results.}
+Three changes of execution made a request about 15\x\ faster and lost no correct answer on the items we
+checked. Lower precision gave cache capacity and cost accuracy. Our data contain no configuration that
+trades accuracy for a faster request.
+\end{takeaway}

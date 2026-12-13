@@ -1,0 +1,138 @@
+\section{Step 8: How to serve more requests?}
+\label{sec:scale}
+\stepbar{8}
+
+One request now takes 7.23~s. The last step asks how to finish more requests per hour. There are three
+options: run several requests at the same time on the same engine, split the model across the eight GPUs in
+a different way, or add a second copy of the model on a second node.
+
+\subsection{Several requests at the same time}
+
+Running $n$ requests together raises the throughput only if each of them takes less than $n$ times as long
+as it takes alone. With Eq.~\eqref{eq:throughput}:
+\begin{equation}
+Q(n) \;=\; \frac{3600\,n}{\bar t(n)} \;>\; Q(1)
+\quad\Longleftrightarrow\quad
+\bar t(n) \;<\; n\,\bar t(1) .
+\label{eq:batching}
+\end{equation}
+This condition follows directly from the definition of $Q$. It is met where a single request leaves the GPUs
+partly idle, so that a second request can use the idle time. It is not met where one request already keeps
+all GPUs busy.
+
+\paragraph{Long prompts: no gain.}
+A 128K request is almost all prefill, and prefill on \cfg{TP8-2K} already uses all eight GPUs.
+
+\begin{example}
+With four requests at a time on \cfg{TP8-2K}, the median request took 44.57~s instead of
+11.05~s, which is 4.03 times as long. Since 4.03 is not below $n=4$, there is no gain: the node finished
+321.0 requests per hour, against 328.8 with one request at a time. The four requests took turns.
+\end{example}
+
+Figure~\ref{fig:tputlat} shows this result as throughput against latency. Running four requests together
+moved the configuration to the right, to four times the latency, at the throughput it already had.
+
+\figw{fig_throughput_latency}{\textbf{Throughput against latency,} 128K prompts. Grey lines are
+Eq.~\eqref{eq:throughput} for 1, 2 and 4 requests at a time. Queue depth 4 means four requests at a time: it
+has four times the latency at the same throughput. A second node doubles the requests in progress at the
+same latency.}{tputlat}
+
+\paragraph{Many short answers per prompt: a large gain.}
+The operational 32K workload is the opposite case. Each prompt is read once and then answered 17\pre\ times,
+and 89\% of the time is decode. With one sequence in decode, each GPU of the pipeline is busy one eighth of
+the time (Step~3), so there is idle time to use. Decoding 8 of the 17 sequences together on \cfg{HF pipeline}
+cut the decode step from 161~ms to 54~ms and the decode time by 2.99\x. The output tokens were identical on
+17 of 17\pre\ sequences.
+
+Decoding all 17 together added nothing (1.003\x). This pointed to the CPU as the next limit, and two small
+fixes confirmed it. First, after every step the result went back to GPU~0, where the CPU spent 12.7~ms
+choosing the next token from the 248,320 entries of the vocabulary. Choosing it on the last GPU took
+0.011~ms and brought the step from 31.1~ms to 19.5~ms. Second, cleaning up Python memory once per item,
+instead of once per finished answer, cut the decode time from 103.0~s to 63.0~s. These tests have different
+scopes, so we do not multiply their gains. On the full operational run, the pipeline with both fixes was
+4.20\x\ faster than the baseline (Appendix~\ref{app:operational}).
+
+\subsection{Other ways to split the model across the eight GPUs}
+
+We compared two more splits with \cfg{TP8-16K}:
+\begin{itemize}[itemsep=0.15em]
+\item \textbf{TP4\x PP2.} The model is cut into two pipeline stages, and each stage uses tensor parallelism
+over four GPUs.
+\item \textbf{Expert parallel.} Whole experts are placed on different GPUs, and tokens are sent to the GPU
+that holds their expert~\cite{deepspeedmoe}.
+\end{itemize}
+TP4\x PP2 took 0.950\x\ [0.942, 0.952] the time of \cfg{TP8-16K} and finished 534.5 requests per hour against
+507.4. Expert parallelism took 0.985\x\ [0.972, 0.989], which is below our 5\% threshold. Neither changed a
+correct answer on 360 items.
+
+TP4\x PP2 has two costs. The first is prompt length. Its engine reported a cache capacity of 144,704\pre\
+tokens and ran with a maximum length of 135,168\pre\ tokens, so it cannot serve a 256K prompt. The second
+cost depends on the length of the answer. TP4\x PP2 reaches the first token earlier (6.39~s against 6.81~s),
+but needs longer for every further token (11.01~ms against 9.85~ms). Its advantage shrinks with every output
+token. Setting Eq.~\eqref{eq:e2e} equal for two configurations A and B gives the answer length at which they
+take the same time:
+\begin{equation}
+n^{*} \;=\; \frac{\mathrm{TTFT}_{B}-\mathrm{TTFT}_{A}}{\mathrm{TPOT}_{A}-\mathrm{TPOT}_{B}} .
+\label{eq:crossover}
+\end{equation}
+
+\begin{example}
+With A = TP4\x PP2 and B = \cfg{TP8-16K}:
+$n^{*}=(6.808-6.388)~\text{s}\,/\,(11.01-9.848)~\text{ms}\approx361$ output tokens. Our answers have about 43
+tokens, so TP4\x PP2 was faster for us. For answers of more than a few hundred tokens, \cfg{TP8-16K} is
+faster (Figure~\ref{fig:outlen}).
+\end{example}
+
+The same calculation shows why CUDA graphs matter more for long answers. With them off, an answer of 1,500
+tokens would take 156~s instead of 25~s.
+
+\figw{fig_output_length}{\textbf{Request time against answer length,} calculated with Eq.~\eqref{eq:e2e} from
+each configuration's measured time to first token and time per output token. Our measurements are near the
+dashed line. Everything to its right is a projection that assumes a constant time per token.}{outlen}
+
+\subsection{A second node}
+
+With a second node, the simplest option is a second replica of the model. Two replicas of \cfg{TP8-16K}
+finished 955.6 requests per hour, against 507.4 for one node in the same run (Figure~\ref{fig:replicas}). We
+describe this with a scaling efficiency $\eta$:
+\begin{equation}
+Q(R\ \text{replicas}) \;=\; \eta\,R\,Q(1), \qquad \eta \;=\; \frac{955.6}{2\times507.4} \;=\; 0.94 .
+\label{eq:replicas}
+\end{equation}
+An efficiency of 1 would mean exactly twice the throughput. The latency of a request stayed the same
+(7.22~s), and each replica produced the same output tokens as the single node on 60 of 60 requests.
+
+The throughput rose 1.88\x, but the cost per request did not fall: 1,000 requests cost 15.8 GPU-hours on one
+node and 16.7 on two. We did not test one model split across both nodes. So we cannot say that replicas are
+the best use of sixteen GPUs. We can say that they scale this model without changing latency or output.
+
+\figw{fig_replicas}{\textbf{A second node as a second replica.} Throughput rises 1.88\x\ with twice the
+GPUs. The dashed mark is exact doubling.}{replicas}
+
+\begin{card}{Ablation F: concurrency, other splits, replicas}
+\begin{cardrows}
+Question & One request is fast. How do we finish more requests per hour? \\
+We changed & Requests at a time: 1 or 4, on \cfg{TP8-2K}. Split: TP4\x PP2, and expert parallel, against
+\cfg{TP8-16K}. Nodes: one or two, with one replica each. On \cfg{HF pipeline}: 1, 8 or 17 sequences decoded
+together. \\
+Kept fixed & BF16 weights. 128K prompts for the first three. 16K chunks for splits and replicas. \\
+Expected & More requests at a time help only where one request leaves GPUs idle (Eq.~\ref{eq:batching}).
+Prefill at 128K does not; decode of one sequence on a pipeline does. Replicas scale with the number of
+nodes. \\
+Measured & Four at a time: 321.0 against 328.8 requests per hour, 4.03\x\ the latency. TP4\x PP2: 0.950\x.
+Expert parallel: 0.985\x. Two replicas: 1.88\x\ the throughput. Eight sequences decoded together: step from
+161 to 54~ms. \\
+Accuracy & No \rtw\ change with four at a time (180 items) or with the two splits (360 items). Replicas and
+joint decoding: identical output tokens (60 of 60; 17 of 17\pre). \\
+Decision & Do not run long prompts together. Use TP4\x PP2 only for prompts up to 135K with short answers.
+Use a second node as a replica. For decode-heavy work, decode several sequences together and keep CPU work
+out of the token loop. \\
+\end{cardrows}
+\end{card}
+
+\begin{takeaway}{Step 8, answer.}
+For long prompts, running several requests together does not raise the throughput: 321 against 329 requests
+per hour, at four times the wait. A second node as a replica gives 1.88\x. Where a prompt gets many answers,
+decoding several of them together does help.
+\textbf{Next.} All six levers are now tested. Section~\ref{sec:pareto} puts the results side by side.
+\end{takeaway}

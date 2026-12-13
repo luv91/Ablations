@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ablations</title>
+<meta name="description" content="Ablation studies, each with a paper (PDF), a project page and a short film.">
+<style>
+@font-face {
+  font-family: "Source Serif 4 Variable";
+  font-style: normal; font-display: swap; font-weight: 200 900;
+  src: url("G1B/assets/fonts/source-serif-4-latin-wght-normal.woff2") format("woff2-variations");
+}
+@font-face {
+  font-family: "Inter Variable";
+  font-style: normal; font-display: swap; font-weight: 100 900;
+  src: url("G1B/assets/fonts/inter-latin-wght-normal.woff2") format("woff2-variations");
+}
+:root {
+  --ink: #1b2430;
+  --ink-2: #52606f;
+  --ground: #eef2f6;
+  --paper: #ffffff;
+  --line: #d3dae3;
+  --compute: #257de0;
+  --compute-deep: #1558a6;
+  --serif: "Source Serif 4 Variable", "Iowan Old Style", Georgia, serif;
+  --sans: "Inter Variable", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+}
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: var(--serif);
+  font-size: 1.125rem;
+  line-height: 1.6;
+}
+a { color: var(--compute-deep); text-underline-offset: 0.15em; }
+:focus-visible { outline: 3px solid var(--compute); outline-offset: 3px; border-radius: 2px; }
+.wrap { max-width: 60rem; margin: 0 auto; padding: 3rem 1rem 4rem; }
+h1 { font-size: 2.4rem; line-height: 1.15; margin: 0 0 0.5rem; }
+.lede { color: var(--ink-2); margin: 0 0 2.5rem; max-width: 40rem; }
+.study {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: 1.5rem;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 1.25rem;
+}
+.study img { width: 100%; height: auto; display: block; border-radius: 6px; border: 1px solid var(--line); }
+.tag { font-family: var(--sans); font-size: 0.8rem; font-weight: 600; letter-spacing: 0.04em; color: var(--compute-deep); margin: 0; }
+.study h2 { font-size: 1.5rem; line-height: 1.2; margin: 0.25rem 0 0.5rem; }
+.study h2 a { color: inherit; text-decoration: none; }
+.study h2 a:hover { text-decoration: underline; }
+.study p.what { margin: 0 0 1rem; color: var(--ink-2); font-size: 1rem; }
+.links { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 0.5rem; font-family: var(--sans); font-size: 0.9rem; }
+.links a { display: inline-block; padding: 0.4rem 0.8rem; border: 1px solid var(--line); border-radius: 6px; text-decoration: none; }
+.links a.primary { background: var(--compute-deep); border-color: var(--compute-deep); color: #fff; }
+@media (max-width: 700px) {
+  .wrap { padding-top: 2rem; }
+  h1 { font-size: 2rem; }
+  .study { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<main class="wrap">
+  <h1>Ablations</h1>
+  <p class="lede">Ablation studies. Each one has a paper (PDF), a project page with every figure, and a short film of the paper.</p>
+
+  <article class="study">
+    <a href="G1B/#film"><img src="G1B/film/poster.jpg" width="1920" height="1080" alt="Opening frame of the film: Big Model, Fixed GPUs"></a>
+    <div>
+      <p class="tag">G1B</p>
+      <h2><a href="G1B/">Big Model, Fixed GPUs</a></h2>
+      <p class="what">How to make it fit, make it fast, and keep it accurate. A step-by-step ablation study of a 122B mixture-of-experts model on eight A100 40GB GPUs: from 105.9 s to 7.23 s per request, with the same weights.</p>
+      <ul class="links">
+        <li><a class="primary" href="G1B/">Project page</a></li>
+        <li><a href="G1B/Big_Model_Fixed_GPUs.pdf">Paper (PDF)</a></li>
+        <li><a href="G1B/#film">Film (3:55)</a></li>
+        <li><a href="G1B/film/Big_Model_Fixed_GPUs_film.mp4">MP4</a></li>
+      </ul>
+    </div>
+  </article>
+</main>
+</body>
+</html>

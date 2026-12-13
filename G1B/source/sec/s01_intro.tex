@@ -1,0 +1,154 @@
+\section{Introduction}
+\label{sec:intro}
+
+Large language models keep getting larger. The GPUs available to a team usually do not change: they are
+whatever the team's servers have. So a common situation is this: we want to run a model that is too large
+for one GPU, on a fixed set of GPUs. Three questions follow.
+\begin{enumerate}[itemsep=0.1em]
+\item \textbf{Fit.} Does the model fit in the memory of the GPUs we have?
+\item \textbf{Speed.} Once it fits, how fast can it generate output?
+\item \textbf{Accuracy.} Do the changes we make to fit the model, or to speed it up, change its answers?
+\end{enumerate}
+
+The three questions are linked, because many settings help one of them and hurt another. For example, storing
+the weights with fewer bits saves memory but can change answers. We call a setting that we can change a
+\emph{lever}. This paper studies six groups of levers. For each lever we report what we expected, what we
+measured, and whether the answers of the model changed.
+
+\paragraph{The case we study.}
+We work through one complete case. The model is Qwen3.5-122B-A10B~\cite{qwen35}. It is a
+\emph{mixture-of-experts} (MoE) model: it has 122B parameters in total, but each token uses only about 10B of
+them. The hardware is one \emph{node}, meaning one server, with eight NVIDIA A100 GPUs of 40~GB each. The test
+data come from the RULER benchmark~\cite{ruler}. Each test \emph{item} is a long
+prompt of 32K to 256K tokens with a short expected answer, and RULER checks whether the model's answer
+contains the expected text. Our main test set has 1,008 items with 128K-token prompts. On this setup we ran
+28 experiments.
+
+\paragraph{Four common assumptions.}
+When we started, we held four assumptions that many practitioners share:
+\begin{enumerate}[itemsep=0.1em]
+\item The memory a model needs is its parameter count times the bytes per parameter.
+\item \emph{Quantization}, which stores the weights with fewer bits, makes a model smaller and also faster.
+\item Sending several requests at the same time raises \emph{throughput}, the number of requests finished per
+hour.
+\item A high GPU \emph{utilization} reading from the \texttt{nvidia-smi} tool means the GPUs are doing useful
+work.
+\end{enumerate}
+In our case each of these was incomplete or wrong. The sections below show this with measurements.
+
+\paragraph{Main result.}
+Figure~\ref{fig:journey} shows the path from the first configuration that fits to the fastest one that keeps
+accuracy. The first configuration is the default way to place a large model on several GPUs with the Hugging
+Face library~\cite{accelerate}: consecutive layers go on consecutive GPUs. We call it the \emph{baseline}.
+With the baseline, one request with a 128K-token prompt takes 105.9~s. Changing how the work is executed
+reduces this to 7.23~s. The weights of the model stay the same.
+
+\figw{fig_journey}{\textbf{From 105.9~s to 7.23~s per request, with the same weights.} Median time of one
+request with a 128K-token prompt on eight A100 GPUs. The rows are the four configurations in the order we
+tried them. Speedups compare the same test items against the first row
+(Section~\ref{sec:measure_speed}).}{journey}
+
+\begin{notebox}[breakable]{Six observations we did not expect}
+\begin{enumerate}[leftmargin=1.5em,itemsep=0.25em]
+\item \textbf{A model that fits is not yet fast.} With the baseline, only one of the eight GPUs computes at
+any moment. In a profiled run, the eight GPUs together did the work of 0.44 GPUs. Making all eight work on
+every token made requests 9.8\x\ faster (Sections~\ref{sec:slow} and~\ref{sec:parallel}).
+\item \textbf{A utilization of 91\% did not mean the GPUs were computing.} In one configuration
+\texttt{nvidia-smi} showed 91\% utilization while computation filled 3\% of the time. The GPUs were mostly
+waiting for each other (Section~\ref{sec:parallel}).
+\item \textbf{One setting gave the largest tuning gain.} Reading the prompt in chunks of 16K tokens instead
+of 2K cut the request time by 34.5\%. No correct answer was lost on 1,008 items (Section~\ref{sec:chunk}).
+\item \textbf{Quantization gave memory, not speed.} 8-bit weights were 8.3\% slower on this GPU. 4-bit
+weights were 9.5\% faster than 16-bit weights at the same chunk size, far less than the chunk size itself
+gave. What quantization did give is memory: room for up to 7.6\x\ more cached tokens
+(Section~\ref{sec:precision}).
+\item \textbf{The number of correct answers hid changed answers.} With 4-bit weights, 340 of 360 answers
+were correct, the same number as before. But three correct answers had become wrong, and three wrong answers
+had become correct (Section~\ref{sec:precision}).
+\item \textbf{Sending more requests at once did not help for long prompts.} Four requests at a time finished
+321 requests per hour; one at a time finished 329. A second node did help: throughput rose 1.88\x\
+(Section~\ref{sec:scale}).
+\end{enumerate}
+\end{notebox}
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}[font=\sffamily\footnotesize,
+  q/.style={draw=black!45,rounded corners=2pt,fill=black!5,align=left,text width=6.75cm,inner sep=4pt,minimum height=0.9cm},
+  ans/.style={align=left,text width=8.2cm,inner sep=1pt,text=black!85,font=\sffamily\scriptsize,anchor=west},
+  hdr/.style={font=\sffamily\scriptsize\bfseries,text=black!60,anchor=south west,inner sep=1pt},
+  arr/.style={-{Stealth[length=4.5pt]},draw=black!60,line width=0.6pt},
+  grp/.style={font=\sffamily\scriptsize\bfseries,text=black!60,rotate=90,anchor=south,inner sep=2pt},
+  node distance=0.27cm]
+\node[q,fill=white] (s0) {\textbf{Start.} A model that is larger than one GPU, and a fixed set of GPUs.};
+\node[q,below=of s0] (s1) {\textbf{Step 1: Does the model fit in memory?}\\{\scriptsize Section~\ref{sec:fit}}};
+\node[q,below=of s1] (s2) {\textbf{Step 2: Why is the baseline slow?}\\{\scriptsize Section~\ref{sec:slow}}};
+\node[q,below=of s2] (s3) {\textbf{Step 3: Use all GPUs at the same time}\\{\scriptsize Section~\ref{sec:parallel}}};
+\node[q,below=of s3] (s4) {\textbf{Step 4: Which engine settings matter?}\\{\scriptsize Section~\ref{sec:engine}}};
+\node[q,below=of s4] (s5) {\textbf{Step 5: Choose the prefill chunk size}\\{\scriptsize Section~\ref{sec:chunk}}};
+\node[q,below=of s5] (s6) {\textbf{Step 6: Does lower precision help?}\\{\scriptsize Section~\ref{sec:precision}}};
+\node[q,below=of s6] (s7) {\textbf{Step 7: What changes with longer prompts?}\\{\scriptsize Section~\ref{sec:context}}};
+\node[q,below=of s7] (s8) {\textbf{Step 8: How to serve more requests?}\\{\scriptsize Section~\ref{sec:scale}}};
+\node[q,below=of s8,fill=black!16,draw=black!70,line width=0.8pt] (s9) {\textbf{Put together.} All results (Section~\ref{sec:pareto}) and what to do with your GPUs (Section~\ref{sec:decide}).};
+\foreach \a/\b in {s0/s1,s1/s2,s2/s3,s3/s4,s4/s5,s5/s6,s6/s7,s7/s8,s8/s9} \draw[arr] (\a.south) -- (\b.north);
+\node[hdr] at ($(s0.north west)+(0,0.08)$) {THE QUESTION OF EACH STEP};
+\node[hdr] at ($(s0.north east)+(0.35,0.08)$) {WHAT WE FOUND, AND WHY THE NEXT STEP FOLLOWS};
+\node[ans] at ($(s0.east)+(0.35,0)$) {Memory is a hard limit: a model that does not fit cannot run.\\\textbf{So we check memory first.}};
+\node[ans] at ($(s1.east)+(0.35,0)$) {It fits with 16-bit weights, but only on all eight GPUs.\\\textbf{So we run it and measure the time.}};
+\node[ans] at ($(s2.east)+(0.35,0)$) {One 128K request takes 105.9 s: one GPU works at a time.\\\textbf{So we change how the GPUs share the work.}};
+\node[ans] at ($(s3.east)+(0.35,0)$) {All GPUs now work on every token: 11.05 s per request.\\\textbf{So we check which engine settings this speed depends on.}};
+\node[ans] at ($(s4.east)+(0.35,0)$) {Two defaults matter, and we keep them. Prefill is 96\% of the time.\\\textbf{So we tune prefill.}};
+\node[ans] at ($(s5.east)+(0.35,0)$) {16K chunks: 7.23 s, no correct answer lost. Weights unchanged.\\\textbf{So we test whether fewer bits help further.}};
+\node[ans] at ($(s6.east)+(0.35,0)$) {Fewer bits free memory, give little speed, and change answers.\\\textbf{So we keep 16 bits and turn to longer prompts.}};
+\node[ans] at ($(s7.east)+(0.35,0)$) {Time grows faster than the prompt: 19.83 s at 256K.\\\textbf{So we ask how to serve many requests.}};
+\node[ans] at ($(s8.east)+(0.35,0)$) {Long prompts run together: no gain. A second node: 1.88\x.\\\textbf{All six levers are now tested.}};
+% groups
+\draw[black!45,line width=0.8pt] ($(s1.north west)+(-0.22,0)$) -- ($(s1.south west)+(-0.22,0)$);
+\node[grp] at ($(s1.west)+(-0.26,0)$) {FIT};
+\draw[black!45,line width=0.8pt] ($(s2.north west)+(-0.22,0)$) -- ($(s5.south west)+(-0.22,0)$);
+\node[grp] at ($(s2.north west)!0.5!(s5.south west)+(-0.26,0)$) {SPEED};
+\draw[black!45,line width=0.8pt] ($(s6.north west)+(-0.22,0)$) -- ($(s8.south west)+(-0.22,0)$);
+\node[grp] at ($(s6.north west)!0.5!(s8.south west)+(-0.26,0)$) {PRECISION, CONTEXT, LOAD};
+\end{tikzpicture}
+\caption{\textbf{The path of the paper.} Left: the question of each step. Right: what the step found, which
+is the reason for the next step. The sections use the same step names. After every change we also check
+whether answers changed (Section~\ref{sec:measure_acc}).}
+\label{fig:roadmap}
+\end{figure}
+
+\paragraph{How this differs from existing guides.}
+NVIDIA's benchmarking guide~\cite{nvidia_nim_bench} starts from a model that is already deployed. Research on
+the cost of inference derives speed limits from the hardware~\cite{pope2023,erdil2025}, and papers on serving
+usually study one technique. We follow the whole path on memory-limited GPUs, in the order a team meets the
+problems, and we also report the changes that did not help.
+
+\paragraph{How the paper is organized.}
+Figure~\ref{fig:roadmap} shows the path of the paper. Each step asks one question, and its answer is the
+reason for the next step. The sections carry the same step names.
+\begin{itemize}[itemsep=0.05em]
+\item \textbf{Section~\ref{sec:problem}} states the problem and defines the terms and symbols.
+\item \textbf{Section~\ref{sec:method}} explains how we measure speed and accuracy and lists the setup.
+\item \textbf{Step 1 (Section~\ref{sec:fit})} computes the memory needed on each GPU, and the smallest number
+of GPUs.
+\item \textbf{Step 2 (Section~\ref{sec:slow})} shows how to find where the time goes, and why the baseline is
+slow.
+\item \textbf{Step 3 (Section~\ref{sec:parallel})} compares two ways to use all GPUs at once: a pipeline and
+tensor parallelism.
+\item \textbf{Step 4 (Section~\ref{sec:engine})} tests which engine defaults the speed depends on.
+\item \textbf{Step 5 (Section~\ref{sec:chunk})} explains what one prefill chunk costs and how to choose the
+chunk size.
+\item \textbf{Step 6 (Section~\ref{sec:precision})} measures what lower precision does to memory, speed and
+answers.
+\item \textbf{Step 7 (Section~\ref{sec:context})} shows how time grows with the prompt, and how to set an
+attention budget.
+\item \textbf{Step 8 (Section~\ref{sec:scale})} shows when concurrency helps and what a second node gives.
+\item \textbf{Section~\ref{sec:pareto}} puts all results in one place, with the trade-offs between them.
+\item \textbf{Section~\ref{sec:decide}} turns the results into a procedure and a decision table for your own
+GPUs.
+\end{itemize}
+
+\paragraph{Scope.}
+This is a case study: one model, one type of GPU, and mostly one request at a time. The exact numbers will
+differ on other models and other hardware. What we expect to carry over is the method: the formulas, the
+order of the steps, and the habit of checking individual answers after every change. A dagger (\pre) marks a
+preliminary measurement.

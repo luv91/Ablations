@@ -1,0 +1,803 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Big Model, Fixed GPUs: How to make it fit, make it fast, and keep it accurate</title>
+
+<meta name="description" content="A step-by-step ablation study of a 122B mixture-of-experts model on eight A100 40GB GPUs. Fifty figures, each with what it shows and why it matters.">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <h1>Big Model, Fixed GPUs</h1>
+    <p class="subtitle">How to make it fit, make it fast, and keep it accurate</p>
+    <p class="what">A step-by-step ablation study of a 122B mixture-of-experts model on eight A100 40GB GPUs.</p>
+    <p class="authors">Authors: to be added</p>
+    <ul class="actions">
+      <li><a class="primary" href="Big_Model_Fixed_GPUs.pdf">Read the paper (PDF)</a></li>
+      <li><a href="#film">Watch the film (3:55)</a></li>
+      <li><a href="Big_Model_Fixed_GPUs_figures.zip">Download all figures (zip)</a></li>
+      
+      <li><a href="#cite">Cite</a></li>
+      <li class="todo">arXiv link: to be added</li>
+    </ul>
+
+    <div class="gpus" role="img" aria-label="With the default placement one of eight GPUs works at a time and a request takes 105.9 seconds. With all eight GPUs working on every token and 16K prefill chunks it takes 7.23 seconds.">
+      <div class="row">
+        <div class="label"><b>Default placement</b><span>one GPU works at a time</span></div>
+        <div class="cells serial" aria-hidden="true"><i class="on"></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        <div class="time">105.9 s<small>per request</small></div>
+      </div>
+      <div class="row">
+        <div class="label"><b>Tuned</b><span>all eight GPUs work on every token</span></div>
+        <div class="cells" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></div>
+        <div class="time">7.23 s<small>per request</small></div>
+      </div>
+      <p class="note">One request with a 128K-token prompt on eight A100 40GB GPUs. The weights are the same in both rows, and no correct answer was lost on 1,008 test items in the last tuning step.</p>
+    </div>
+  </div>
+</header>
+
+<nav class="strip" aria-label="The eight steps">
+  <div class="wrap">
+    <a class="side" href="#summary">Summary</a>
+    <ol>
+        <li><a href="#step-1"><b>1</b>Fit</a></li>
+        <li><a href="#step-2"><b>2</b>Why slow</a></li>
+        <li><a href="#step-3"><b>3</b>All GPUs</a></li>
+        <li><a href="#step-4"><b>4</b>Engine</a></li>
+        <li><a href="#step-5"><b>5</b>Chunk size</a></li>
+        <li><a href="#step-6"><b>6</b>Precision</a></li>
+        <li><a href="#step-7"><b>7</b>Context</a></li>
+        <li><a href="#step-8"><b>8</b>Scale</a></li>
+    </ol>
+    <a class="side" href="#results">All results</a>
+    <a class="side" href="#decide">What to do</a>
+  </div>
+</nav>
+
+<main>
+
+<section id="film" class="film">
+  <div class="wrap">
+    <h2>The paper as a film</h2>
+    <p class="prose">The eight steps in 3 minutes 55 seconds, without sound: what happens with 1, 2, 4, 8 and 16 GPUs,
+    and what each step changed. Every number in the film is a number of the paper.</p>
+    <video controls playsinline preload="metadata" poster="film/poster.jpg" width="1920" height="1080" aria-describedby="film-scenes">
+      <source src="film/Big_Model_Fixed_GPUs_film.mp4" type="video/mp4">
+      <a href="film/Big_Model_Fixed_GPUs_film.mp4">Download the film (MP4)</a>
+    </video>
+    <p class="meta">Download the film: <a href="film/Big_Model_Fixed_GPUs_film.mp4" download>1080p (21 MB)</a>, or a <a href="film/Big_Model_Fixed_GPUs_film_720p.mp4" download>smaller copy (720p, 6 MB)</a>.</p>
+    <details id="film-scenes">
+      <summary>What each scene says</summary>
+      <ol class="scenes">
+        <li><a href="#film" data-t="0.35">0:00</a><span>Big Model, Fixed GPUs: how to make it fit, make it fast, and keep it accurate. One 122B model on eight NVIDIA A100 GPUs with 40 GB each. From 105.9 s to 7.23 s per request, with the same weights.</span></li>
+        <li><a href="#film" data-t="6.65">0:06</a><span>The model is larger than the memory of one GPU.</span></li>
+        <li><a href="#film" data-t="18.35">0:18</a><span>Add GPUs until each share of the weights fits. <span class="cap">With 16-bit weights, the model fits only on all eight GPUs.</span></span></li>
+        <li><a href="#film" data-t="30.65">0:30</a><span>Each GPU also needs room for the prompt. <span class="cap">Step 1 answer: 16-bit weights on eight GPUs, with room for one prompt of 256K tokens.</span></span></li>
+        <li><a href="#film" data-t="42.05">0:42</a><span>One token uses about 10B parameters. Memory must still hold all 122B. <span class="cap">Compute follows the 10B active parameters. Memory follows the 122B total.</span></span></li>
+        <li><a href="#film" data-t="52.55">0:52</a><span>The default placement puts the layers on the GPUs in order. Only one GPU works at a time. <span class="cap">A model that fits is not yet fast.</span></span></li>
+        <li><a href="#film" data-t="65.15">1:05</a><span>A request has two phases: read the prompt, then write the answer. <span class="cap">91% of this request is prefill. So we first speed up reading the prompt.</span></span></li>
+        <li><a href="#film" data-t="78.35">1:18</a><span>First try, a pipeline: cut the prompt into chunks, so that several GPUs work at once. <span class="cap">The fast GPUs wait for the slow ones. For this prompt, a pipeline can reach about 3×.</span></span></li>
+        <li><a href="#film" data-t="90.95">1:31</a><span>Tensor parallelism: every GPU holds a slice of every layer. All eight work on every token. <span class="cap">Step 3 answer: a request with a 128K prompt takes 11.05 s instead of 105.9 s.</span></span></li>
+        <li><a href="#film" data-t="102.35">1:42</a><span>Two default settings carry the speed. Keep them on. <span class="cap">Two more settings made no measurable difference. None of the four changed a correct answer (180 test items).</span></span></li>
+        <li><a href="#film" data-t="115.55">1:55</a><span>The prompt is read in chunks. Every chunk has a fixed cost, so use fewer, larger chunks. <span class="cap">Step 5 answer: 7.23 s per request. Memory sets the upper end: with 32K chunks, a prompt of 256K tokens no longer fits.</span></span></li>
+        <li><a href="#film" data-t="132.65">2:12</a><span>Same model, same weights, same eight GPUs. About 15 times faster. <span class="cap">No step changed the weights. The last step lost no correct answer on 1,008 test items.</span></span></li>
+        <li><a href="#film" data-t="144.65">2:24</a><span>Storing the weights with fewer bits frees memory. <span class="cap">Fewer bits gave memory. They gave little speed.</span></span></li>
+        <li><a href="#film" data-t="156.35">2:36</a><span>But fewer bits change answers, and the number of correct answers hides it. <span class="cap">4-bit weights were 9.5% faster, and we still did not keep them. Accuracy decides.</span></span></li>
+        <li><a href="#film" data-t="172.85">2:53</a><span>Twice the prompt takes more than twice the time. <span class="cap">At 256K tokens, attention takes 57% of the time.</span></span></li>
+        <li><a href="#film" data-t="185.15">3:05</a><span>A fixed attention budget becomes too small as the prompt grows. <span class="cap">Step 7 answer: set the budget as a share of the prompt, not as a fixed number of tokens.</span></span></li>
+        <li><a href="#film" data-t="199.25">3:19</a><span>To serve more requests, add a second server. Do not run long prompts together. <span class="cap">Running requests together helps only when one request leaves GPUs idle. Here one long prompt already uses all eight.</span></span></li>
+        <li><a href="#film" data-t="213.35">3:33</a><span>The same 122B model on 1, 2, 4, 8 and 16 GPUs.</span></li>
+        <li><a href="#film" data-t="228.95">3:49</a><span>Make it fit. Make it fast without changing the weights. Check accuracy after every change.</span></li>
+      </ol>
+    </details>
+  </div>
+</section>
+
+<section id="summary">
+  <div class="wrap">
+    <h2>Summary</h2>
+    <p class="prose">Compute is usually fixed, and models keep getting larger. How should a model that is larger than any single GPU be run so that it fits in memory, generates output as fast as possible, and loses as little accuracy as possible? We answer this for one case: Qwen3.5-122B-A10B, a 122B-parameter mixture-of-experts model, on eight NVIDIA A100 40GB GPUs, with prompts of 32K to 256K tokens. In 28 experiments we change six kinds of settings and measure memory, speed, and accuracy on the RULER benchmark.</p>
+    <p class="prose">With 16-bit weights the model fits only on all eight GPUs. Run in the default way, a request with a 128K-token prompt takes 105.9 s. Using all eight GPUs for every token and reading the prompt in larger chunks brings this to 7.23 s, about 15× faster, with the same weights. The last step lost no correct answer on 1,008 test items. Storing the weights in 8 or 4 bits freed memory, but it gave at most a 9.5% speedup and turned some correct answers into wrong ones. We end with a step-by-step procedure and a decision table for 1 to 16 GPUs.</p>
+    
+<figure class="fig" id="fig-1">
+  <a class="plate" href="figs/fig01_journey.png"><img src="figs/fig01_journey.png" alt="Figure 1: From 105.9 s to 7.23 s per request, with the same weights" width="1430" height="466" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 1 <a href="figs/fig01_journey.pdf">PDF</a><a href="figs/fig01_journey.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>From 105.9 s to 7.23 s per request, with the same weights.</strong> Median time of one request with a 128K-token prompt on eight A100 GPUs. The rows are the four configurations in the order we tried them. Speedups compare the same test items against the first row (Section 3.1).</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>The whole gain comes from how the work is executed. The weights are the same in all four rows.</p></div>
+  </figcaption>
+</figure>
+    <h3>Six observations we did not expect</h3>
+    <ol class="observations">
+      <li><strong>A model that fits is not yet fast.</strong> With the baseline, only one of the eight GPUs computes at any moment. In a profiled run, the eight GPUs together did the work of 0.44 GPUs. Making all eight work on every token made requests 9.8× faster (Sections 5 and 6).</li>
+      <li><strong>A utilization of 91% did not mean the GPUs were computing.</strong> In one configuration <code>nvidia-smi</code> showed 91% utilization while computation filled 3% of the time. The GPUs were mostly waiting for each other (Section 6).</li>
+      <li><strong>One setting gave the largest tuning gain.</strong> Reading the prompt in chunks of 16K tokens instead of 2K cut the request time by 34.5%. No correct answer was lost on 1,008 items (Section 8).</li>
+      <li><strong>Quantization gave memory, not speed.</strong> 8-bit weights were 8.3% slower on this GPU. 4-bit weights were 9.5% faster than 16-bit weights at the same chunk size, far less than the chunk size itself gave. What quantization did give is memory: room for up to 7.6× more cached tokens (Section 9).</li>
+      <li><strong>The number of correct answers hid changed answers.</strong> With 4-bit weights, 340 of 360 answers were correct, the same number as before. But three correct answers had become wrong, and three wrong answers had become correct (Section 9).</li>
+      <li><strong>Sending more requests at once did not help for long prompts.</strong> Four requests at a time finished 321 requests per hour; one at a time finished 329. A second node did help: throughput rose 1.88×\ (Section 11).</li>
+    </ol>
+  </div>
+</section>
+
+<section id="setup">
+  <div class="wrap">
+    <h2>How the study is set up</h2>
+    <p class="prose">The study has eight steps. Each step asks one question, changes one group of settings, and
+    measures two things: how the speed changes, and whether the answers of the model change. Below every figure on
+    this page you find what it shows, taken from the caption in the paper, and why it matters. Select a figure
+    to open it at full size.</p>
+    
+<figure class="fig" id="fig-2">
+  <a class="plate" href="figs/fig02_roadmap.png"><img src="figs/fig02_roadmap.png" alt="Figure 2: The path of the paper" width="1441" height="1065" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 2 <a href="figs/fig02_roadmap.pdf">PDF</a><a href="figs/fig02_roadmap.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>The path of the paper.</strong> Left: the question of each step. Right: what the step found, which is the reason for the next step. The sections use the same step names. After every change we also check whether answers changed (Section 3.2).</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>Each step answers one question, and the answer is the reason for the next step. The paper has one section per step, with the same names.</p></div>
+  </figcaption>
+</figure>
+    
+<figure class="fig" id="fig-3">
+  <a class="plate" href="figs/fig03_schem_problem.png"><img src="figs/fig03_schem_problem.png" alt="Figure 3: Eq. (1) as a picture" width="1430" height="773" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 3 <a href="figs/fig03_schem_problem.pdf">PDF</a><a href="figs/fig03_schem_problem.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Eq. (1) as a picture.</strong> We choose the settings on the left. The goal and the three limits are on the right, with the values of the final configuration (<span class="cfg">TP8-16K</span>).</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>Fit, speed and accuracy are one problem: the shortest request time under a memory limit, a cache limit and an accuracy limit.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-4">
+  <a class="plate" href="figs/fig04_levers.png"><img src="figs/fig04_levers.png" alt="Figure 4: The six levers" width="1441" height="810" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 4 <a href="figs/fig04_levers.pdf">PDF</a><a href="figs/fig04_levers.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>The six levers.</strong> Green: what the lever is meant to improve. Red: what it can cost. Each step measures both sides.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>The first three levers change how the work is executed and should cost no accuracy. Precision and attention budget change what the model computes, so accuracy is their expected cost.</p></div>
+  </figcaption>
+</figure>
+    <h3>Names used in the figures</h3>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th scope="col">Name</th><th scope="col">What it is</th><th scope="col">Role</th><th scope="col">Request</th></tr></thead>
+        <tbody>
+      <tr><th scope="row"><span class="cfg">HF layer split</span></th><td>Hugging Face Transformers. Consecutive layers sit on consecutive GPUs.</td><td>the baseline</td><td>105.9 s</td></tr>
+      <tr><th scope="row"><span class="cfg">HF pipeline</span></th><td>The same placement, but the GPUs work on different prompt chunks at the same time.</td><td>keeps the baseline's exact output</td><td>43.76 s</td></tr>
+      <tr><th scope="row"><span class="cfg">TP8-2K</span></th><td>vLLM. Every layer is split across all eight GPUs (tensor parallelism). Prefill chunks of 2,048 tokens.</td><td>reference for Steps 4 to 6</td><td>11.05 s</td></tr>
+      <tr><th scope="row"><span class="cfg">TP8-16K</span></th><td>The same with prefill chunks of 16,384 tokens.</td><td>the tuned configuration</td><td>7.23 s</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="prose">Other terms: <strong>prefill</strong> is the phase in which the model reads the prompt, and
+    <strong>decode</strong> is the phase in which it writes the answer. <strong>TTFT</strong> is the time to the
+    first token, and <strong>TPOT</strong> is the time per output token. A dagger (†) marks a preliminary
+    measurement.</p>
+    <h3>How accuracy is checked</h3>
+    <p class="prose">After every change, the new answers are compared with the reference answers on the same
+    RULER items in four ways: the mean score, the score ratio in each of four task categories, the number of
+    fully correct items, and the flips. A change is kept only if it is at least 5% faster, no category falls more
+    than 1% below the reference, and at most 2% of the items go from correct to wrong.</p>
+    
+<figure class="fig" id="fig-5">
+  <a class="plate" href="figs/fig05_schem_flips.png"><img src="figs/fig05_schem_flips.png" alt="Figure 5: Why we count flips" width="1430" height="387" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 5 <a href="figs/fig05_schem_flips.pdf">PDF</a><a href="figs/fig05_schem_flips.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Why we count flips.</strong> In this made-up example of 20 items, 17 are correct before and after the change. The count hides that six answers changed, three in each direction.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>A count of correct answers can stay the same while individual answers change. This is why we count flips in both directions.</p></div>
+  </figcaption>
+</figure>
+  </div>
+</section>
+
+<section id="step-1">
+  <div class="wrap">
+    <h2><span class="stepno">Step 1 of 8</span>Does the model fit in memory?</h2>
+    <div class="answer"><p><span class="lead">What we found</span>In 16 bits the model fits only when all eight GPUs share it. One 256K prompt then uses 36.0 of the usable 39.5 GiB on each GPU, so there is room for one long request at a time.</p></div>
+    
+<figure class="fig" id="fig-6">
+  <a class="plate" href="figs/fig06_schem_moe.png"><img src="figs/fig06_schem_moe.png" alt="Figure 6: Memory follows the total parameter count; computation follows the active count" width="1430" height="436" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 6 <a href="figs/fig06_schem_moe.pdf">PDF</a><a href="figs/fig06_schem_moe.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Memory follows the total parameter count; computation follows the active count.</strong> One MoE layer has 256 experts. Each token is routed to 8 of them, and two tokens usually use different ones.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>Plan memory with the total parameter count (122B), not with the active count (about 10B). Every expert has to be loaded.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-7">
+  <a class="plate" href="figs/fig07_weights_per_gpu.png"><img src="figs/fig07_weights_per_gpu.png" alt="Figure 7: Weights per GPU for the 233 GiB checkpoint" width="1430" height="604" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 7 <a href="figs/fig07_weights_per_gpu.pdf">PDF</a><a href="figs/fig07_weights_per_gpu.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Weights per GPU for the 233 GiB checkpoint</strong> (Eq. 8). A point must lie below the dashed line to fit, with the grey band left free for one 256K prompt. Filled markers are configurations we ran; hollow markers are calculated only. The real 4-bit checkpoint is estimated at about 65 GiB, a little above the 4-bit line.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>With 16-bit weights the model needs all eight 40 GB GPUs. Each halving of the bits halves the number of GPUs.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-8">
+  <a class="plate" href="figs/fig08_memory_ledger.png"><img src="figs/fig08_memory_ledger.png" alt="Figure 8: Where the 40 GiB of each GPU go" width="1430" height="387" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 8 <a href="figs/fig08_memory_ledger.pdf">PDF</a><a href="figs/fig08_memory_ledger.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Where the 40 GiB of each GPU go</strong> in the tuned configuration. Top: what the engine sets aside when it starts<sup>†</sup>. Bottom: what one 256K prompt uses. The weights take 28.66 GiB before any token is read.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>The weights take 28.66 of 40 GiB on every GPU before any token is read. One 256K prompt then fits, with 3.5 GiB to spare.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-9">
+  <a class="plate" href="figs/fig09_peak_memory.png"><img src="figs/fig09_peak_memory.png" alt="Figure 9: Peak memory per GPU is almost the same in every run" width="1430" height="505" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 9 <a href="figs/fig09_peak_memory.pdf">PDF</a><a href="figs/fig09_peak_memory.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Peak memory per GPU is almost the same in every run.</strong> 4-bit weights are a quarter of the size and still peak at 37.53 GiB, within 0.03 GiB of the 16-bit reference.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>Peak memory cannot show what a change saved, because the engine turns all free memory into cache.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-10">
+  <a class="plate" href="figs/fig10_kv_capacity.png"><img src="figs/fig10_kv_capacity.png" alt="Figure 10: Memory levers change cache capacity" width="1430" height="545" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 10 <a href="figs/fig10_kv_capacity.pdf">PDF</a><a href="figs/fig10_kv_capacity.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Memory levers change cache capacity.</strong> Tokens of KV cache that each configuration reports<sup>†</sup>, and how many 256K prompts that is. A value of 1.29 prompts means that one 256K prompt fits, not that 1.29 can run at once.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>To see what a memory lever gave, read the cache capacity that the engine reports. It differs by a factor of 15 across our runs.</p></div>
+  </figcaption>
+</figure>
+    
+    <p class="prose"><strong>Next.</strong> The model fits. We run it in the default way and measure how fast it is (Step 2).</p>
+  </div>
+</section>
+
+<section id="step-2">
+  <div class="wrap">
+    <h2><span class="stepno">Step 2 of 8</span>Why is the baseline slow?</h2>
+    <div class="answer"><p><span class="lead">What we found</span>The baseline is slow because of how the work is scheduled. Only one GPU works at a time, and the GPU that works loses as much time between kernels as inside them. The model and the hardware are not the limit: a decode step takes 12.5 times as long as reading its weights.</p></div>
+    
+<figure class="fig" id="fig-11">
+  <a class="plate" href="figs/fig11_phase_split.png"><img src="figs/fig11_phase_split.png" alt="Figure 11: The baseline is limited by prefill on one workload and by decode on the other" width="1430" height="387" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 11 <a href="figs/fig11_phase_split.pdf">PDF</a><a href="figs/fig11_phase_split.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>The baseline is limited by prefill on one workload and by decode on the other.</strong> Share of request time on <span class="cfg">HF layer split</span>. Top: a 128K prompt with one short answer. Bottom: a 32K prompt answered 17 times<sup>†</sup>.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>Find the phase that takes the time before tuning anything. Prefill and decode need different fixes.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-12">
+  <a class="plate" href="figs/fig12_schem_layer_split.png"><img src="figs/fig12_schem_layer_split.png" alt="Figure 12: A layer split uses one GPU at a time" width="1430" height="396" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 12 <a href="figs/fig12_schem_layer_split.pdf">PDF</a><a href="figs/fig12_schem_layer_split.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>A layer split uses one GPU at a time</strong> (Eq. 12). The request moves from GPU to GPU. The strips below show when each GPU computes.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>With a layer split, seven of the eight GPUs wait at any moment. Tuning inside one GPU cannot fix that.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-13">
+  <a class="plate" href="figs/fig13_idle_gaps.png"><img src="figs/fig13_idle_gaps.png" alt="Figure 13: Idle time on the GPUs, by length of gap" width="1430" height="624" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 13 <a href="figs/fig13_idle_gaps.pdf">PDF</a><a href="figs/fig13_idle_gaps.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Idle time on the GPUs, by length of gap,</strong> for one 32K item. Values are summed over the eight GPUs. The second runner shown, <span class="cfg">HF pipeline</span>, is introduced in Step 3: it removes the long gaps, but the short launch gaps remain. The dashed line is the total compute time.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>The baseline loses time in two ways: GPUs wait for each other, and the GPU that works waits between its kernels for as long as it computes.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-14">
+  <a class="plate" href="figs/fig14_decode_step.png"><img src="figs/fig14_decode_step.png" alt="Figure 14: One decode step, from the baseline to the tuned engine" width="1430" height="545" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 14 <a href="figs/fig14_decode_step.pdf">PDF</a><a href="figs/fig14_decode_step.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>One decode step, from the baseline to the tuned engine,</strong> against the time needed to read the active weights (Eq. 13). The rows use two definitions, as measured: time per output token and time per forward pass. The middle rows are explained in Steps 4 and 8.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>A decode step of the baseline takes 12.5 times as long as reading its weights. The hardware is not the limit.</p></div>
+  </figcaption>
+</figure>
+    
+    <p class="prose"><strong>Next.</strong> We make all GPUs work at the same time (Step 3). The launch gaps between kernels return in Step 4.</p>
+  </div>
+</section>
+
+<section id="step-3">
+  <div class="wrap">
+    <h2><span class="stepno">Step 3 of 8</span>Use all GPUs at the same time</h2>
+    <div class="answer"><p><span class="lead">What we found</span>With tensor parallelism all eight GPUs work on every token, and a 128K request goes from 105.9 s to 11.05 s. A pipeline reaches 2.37× and keeps the exact output, but its structure limits it to about 3× here.</p></div>
+    
+<figure class="fig" id="fig-15">
+  <a class="plate" href="figs/fig15_schem_three_layouts.png"><img src="figs/fig15_schem_three_layouts.png" alt="Figure 15: The same work under three splits" width="1430" height="743" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 15 <a href="figs/fig15_schem_three_layouts.pdf">PDF</a><a href="figs/fig15_schem_three_layouts.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>The same work under three splits,</strong> if every chunk took one time slot per GPU. Each row is one GPU and each coloured cell is one chunk being processed. Real engines stay below these ideal numbers; the rest of this step measures by how much.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>An idealized comparison of the three ways to split a model: 64, 15 and 8 time slots for the same work.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-16">
+  <a class="plate" href="figs/fig16_pipeline_timeline.png"><img src="figs/fig16_pipeline_timeline.png" alt="Figure 16: One 128K request on the pipeline" width="1430" height="565" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 16 <a href="figs/fig16_pipeline_timeline.pdf">PDF</a><a href="figs/fig16_pipeline_timeline.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>One 128K request on the pipeline</strong><sup>†</sup>. Each row is one GPU, and its eight bars are prompt chunks 1 to 8. The number in brackets is how many full-attention layers the GPU holds. Dark bars form the longest chain of dependent work (Eq. 15).</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>The trace shows why a pipeline stays below its ideal speedup: later chunks take longer, and one chain of dependent work sets the total time.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-17">
+  <a class="plate" href="figs/fig17_chunk_time_growth.png"><img src="figs/fig17_chunk_time_growth.png" alt="Figure 17: Later chunks cost more" width="1430" height="575" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 17 <a href="figs/fig17_chunk_time_growth.pdf">PDF</a><a href="figs/fig17_chunk_time_growth.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Later chunks cost more.</strong> Time one GPU (one stage of the pipeline) spends on each of the eight chunks, from the trace in Figure 16<sup>†</sup>. The lines are means over GPUs 1, 3, 5, 7 (two full-attention layers) and over GPUs 2, 4, 6 (one layer). GPU 0 also holds one layer and is slower; we do not know why.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>The cost of a chunk grows in a straight line with the prompt already read, in proportion to the number of full-attention layers on the GPU.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-18">
+  <a class="plate" href="figs/fig18_pipeline_bound.png"><img src="figs/fig18_pipeline_bound.png" alt="Figure 18: What a pipeline could and did deliver" width="1430" height="545" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 18 <a href="figs/fig18_pipeline_bound.pdf">PDF</a><a href="figs/fig18_pipeline_bound.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>What a pipeline could and did deliver.</strong> The curve is Eq. (14) for eight GPUs. At eight chunks the ideal limit is 4.27×, the limit with the measured chunk costs is 3.15× (Eq. 15), and the measured prefill speedup is 2.84×.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>The pipeline was not badly implemented. It ran within 1% of the limit that its structure allows for this request.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-19">
+  <a class="plate" href="figs/fig19_busy_vs_bound.png"><img src="figs/fig19_busy_vs_bound.png" alt="Figure 19: How busy the pipeline keeps a GPU" width="1430" height="347" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 19 <a href="figs/fig19_busy_vs_bound.pdf">PDF</a><a href="figs/fig19_busy_vs_bound.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>How busy the pipeline keeps a GPU,</strong> against the limit of Eq. (14). Mean over 60 items at 128K<sup>†</sup>.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>The pipeline keeps a GPU busy 36.9% of prefill, against an ideal 53.3%. In decode it stays at the one-in-eight limit.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-20">
+  <a class="plate" href="figs/fig20_busy_per_gpu.png"><img src="figs/fig20_busy_per_gpu.png" alt="Figure 20: Busy share of each GPU in the pipeline" width="1430" height="535" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 20 <a href="figs/fig20_busy_per_gpu.pdf">PDF</a><a href="figs/fig20_busy_per_gpu.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Busy share of each GPU in the pipeline</strong><sup>†</sup>. In prefill, GPUs with two full-attention layers are busiest. In decode, every GPU is at the 1/8 limit of Eq. (12). The asterisk marks a stall of GPU 0 on the last chunk, seen on 10 of 60 items<sup>†</sup>.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>GPUs with two full-attention layers are busy about 43% of prefill, and GPUs with one layer about 27%. The fast GPUs wait for the slow ones.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-21">
+  <a class="plate" href="figs/fig21_decode_staircase.png"><img src="figs/fig21_decode_staircase.png" alt="Figure 21: Decode on the pipeline: one GPU after another" width="1430" height="515" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 21 <a href="figs/fig21_decode_staircase.pdf">PDF</a><a href="figs/fig21_decode_staircase.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Decode on the pipeline: one GPU after another.</strong> A window of 0.9 s from the request of Figure 16<sup>†</sup>.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>A pipeline cannot speed up the decoding of a single sequence: one token still visits the eight GPUs in order.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-22">
+  <a class="plate" href="figs/fig22_utilization_counter.png"><img src="figs/fig22_utilization_counter.png" alt="Figure 22: Utilization reading against time spent computing" width="1430" height="396" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 22 <a href="figs/fig22_utilization_counter.pdf">PDF</a><a href="figs/fig22_utilization_counter.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Utilization reading against time spent computing,</strong> for one profiled 32K item. On the pipeline the reading is 91.4%, while compute kernels fill 3.0% of the time.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>A utilization reading of 91% went together with 3% of the time spent computing. The reading does not tell whether a GPU computes.</p></div>
+  </figcaption>
+</figure>
+    
+<div class="tablewrap">
+  <table class="ablation">
+    <caption>Ablation A: how the model is split across the GPUs</caption>
+    <tbody>
+      <tr><th scope="row">Question</th><td>Can the eight GPUs work on one request at the same time?</td></tr>
+      <tr><th scope="row">We changed</th><td>The split: layer split (<span class="cfg">HF layer split</span>); the same layers as a pipeline of 8 stages over 8 prompt chunks (<span class="cfg">HF pipeline</span>); every layer split across all 8 GPUs (<span class="cfg">TP8-2K</span>, vLLM).</td></tr>
+      <tr><th scope="row">Kept fixed</th><td>Model, BF16 weights, 8 GPUs, one request at a time, 128K prompts. The change to vLLM also changes the engine and its kernels.</td></tr>
+      <tr><th scope="row">Expected</th><td>Layer split: each GPU busy at most 1/8 of the time (Eq. 12). Pipeline: at most 4.27× (Eq. 14). Tensor parallelism: no such limit.</td></tr>
+      <tr><th scope="row">Measured</th><td>Pipeline: 2.37× [2.29, 2.44] on execution time and 2.22× [2.16, 2.29] on the full time per item (ratios of total times, 60 items). <span class="cfg">TP8-2K</span>: 9.77× [9.55, 9.78] (20 items, paired).</td></tr>
+      <tr><th scope="row">Accuracy</th><td>Pipeline: identical output tokens on 60 of 60 items. <span class="cfg">TP8-2K</span>: same mean score on 60 items, no item changed correctness<sup>†</sup>.</td></tr>
+      <tr><th scope="row">Decision</th><td><span class="cfg">TP8-2K</span> becomes the reference. The pipeline stays useful where the exact output of the Hugging Face runner is required.</td></tr>
+    </tbody>
+  </table>
+</div>
+    <p class="prose"><strong>Next.</strong> <span class="cfg">TP8-2K</span> is fast with its default settings. Before tuning it, we check which of these defaults the speed depends on (Step 4).</p>
+  </div>
+</section>
+
+<section id="step-4">
+  <div class="wrap">
+    <h2><span class="stepno">Step 4 of 8</span>Which engine settings matter?</h2>
+    <div class="answer"><p><span class="lead">What we found</span>Two defaults carry the speed: CUDA graphs for decode, and the FlashAttention kernel for both phases. They must stay on. The other two settings make no measurable difference.</p></div>
+    
+<figure class="fig" id="fig-23">
+  <a class="plate" href="figs/fig23_schem_kernels.png"><img src="figs/fig23_schem_kernels.png" alt="Figure 23: What CUDA graphs change in a decode step" width="1430" height="446" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 23 <a href="figs/fig23_schem_kernels.pdf">PDF</a><a href="figs/fig23_schem_kernels.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>What CUDA graphs change in a decode step</strong> (Eq. 16). Without them, every kernel waits for its own launch. With them, the recorded step is launched once. The two times are our measurements.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>CUDA graphs replace the separate launch of every kernel with one launch for the whole step. Without them a decode step took 97.0 ms instead of 9.9 ms.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-24">
+  <a class="plate" href="figs/fig24_engine_toggles.png"><img src="figs/fig24_engine_toggles.png" alt="Figure 24: Four engine settings, each against TP8-2K" width="1430" height="406" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 24 <a href="figs/fig24_engine_toggles.pdf">PDF</a><a href="figs/fig24_engine_toggles.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Four engine settings, each against <span class="cfg">TP8-2K</span></strong> on the same 20 items. Bars are paired time ratios (Eq. 4) with 95% intervals. Above 1 is slower.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>Two defaults carry the speed: CUDA graphs and the FlashAttention kernel. The other two settings make no measurable difference.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-25">
+  <a class="plate" href="figs/fig25_toggle_phase.png"><img src="figs/fig25_toggle_phase.png" alt="Figure 25: Which phase each setting acts on" width="1430" height="575" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 25 <a href="figs/fig25_toggle_phase.pdf">PDF</a><a href="figs/fig25_toggle_phase.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Which phase each setting acts on.</strong> Time to first token and time per output token, each as a ratio to <span class="cfg">TP8-2K</span>, with the absolute change in brackets.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>CUDA graphs matter only for decode. The attention kernel matters for both phases.</p></div>
+  </figcaption>
+</figure>
+    
+<div class="tablewrap">
+  <table class="ablation">
+    <caption>Ablation B: engine settings</caption>
+    <tbody>
+      <tr><th scope="row">Question</th><td>Which default settings of the engine does the speed depend on?</td></tr>
+      <tr><th scope="row">We changed</th><td>One setting at a time: CUDA graphs off; attention kernel from FlashAttention to Triton; <code>torch.compile</code> off; MoE kernel tile sizes tuned for the A100.</td></tr>
+      <tr><th scope="row">Kept fixed</th><td>vLLM, tensor parallelism over 8 GPUs, BF16, 2K chunks, the same 20 timing items and 180 accuracy items.</td></tr>
+      <tr><th scope="row">Expected</th><td>Decode consists of many small kernels, so launches should matter there (Eq. 16). Prefill at 128K spends much of its time in attention, so the attention kernel should matter there.</td></tr>
+      <tr><th scope="row">Measured</th><td>CUDA graphs off: 1.349× [1.092, 1.448]. Triton attention: 1.575× [1.569, 1.579]. <code>torch.compile</code> off: 1.004× [0.996, 1.010]. Tuned MoE kernel: 0.959× [0.943, 1.002].</td></tr>
+      <tr><th scope="row">Accuracy</th><td>No correct → wrong change in any of the four (180 items each).</td></tr>
+      <tr><th scope="row">Decision</th><td>Keep the defaults. Do not adopt the tuned MoE kernel.</td></tr>
+    </tbody>
+  </table>
+</div>
+    <p class="prose"><strong>Next.</strong> Of the 11.05 s, 10.60 s are prefill. The next lever has to act on prefill, and the setting that controls it is the prefill chunk size (Step 5).</p>
+  </div>
+</section>
+
+<section id="step-5">
+  <div class="wrap">
+    <h2><span class="stepno">Step 5 of 8</span>Choose the prefill chunk size</h2>
+    <div class="answer"><p><span class="lead">What we found</span>With 16K chunks a 128K request takes 7.23 s instead of 11.05 s, and no correct answer was lost on 1,008 items. Memory sets the upper end: with 32K chunks the longest prompt no longer fits.</p></div>
+    
+<figure class="fig" id="fig-26">
+  <a class="plate" href="figs/fig26_roofline.png"><img src="figs/fig26_roofline.png" alt="Figure 26: Roofline for one A100 and for eight" width="1430" height="664" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 26 <a href="figs/fig26_roofline.pdf">PDF</a><a href="figs/fig26_roofline.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Roofline for one A100 and for eight.</strong> Points are lower bounds that count only the weights. The 2K chunk lies in the memory-limited part, left of the ridge. Even the tuned configuration reaches 15% of the eight-GPU roof on this bound; attention, cache reads and communication are not counted here.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>With the default chunk of 2K tokens, prefill of this MoE model is limited by reading weights, not by arithmetic.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-27">
+  <a class="plate" href="figs/fig27_schem_chunks.png"><img src="figs/fig27_schem_chunks.png" alt="Figure 27: Why a larger chunk is faster" width="1430" height="585" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 27 <a href="figs/fig27_schem_chunks.pdf">PDF</a><a href="figs/fig27_schem_chunks.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Why a larger chunk is faster</strong> (Eq. 19). The work on the prompt itself is the same for any chunk size. Each chunk adds a fixed cost, and 16K chunks need 8 passes instead of 64.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>The work on the prompt is the same for any chunk size. What changes is how often the fixed cost of a pass is paid: 64 times or 8 times.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-28">
+  <a class="plate" href="figs/fig28_chunk_ttft.png"><img src="figs/fig28_chunk_ttft.png" alt="Figure 28: Time to first token against chunk size" width="1430" height="594" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 28 <a href="figs/fig28_chunk_ttft.pdf">PDF</a><a href="figs/fig28_chunk_ttft.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Time to first token against chunk size,</strong> 128K prompts. The grey curve is Eq. (19) fitted to the four measured points. A 32K chunk was not timed, because with it a 256K prompt no longer fits.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>Going from 2K to 16K chunks cuts the time to first token from 10.60 s to 6.78 s. A larger chunk would gain at most 0.4 s and lose the longest prompt.</p></div>
+  </figcaption>
+</figure>
+    
+<div class="tablewrap">
+  <table class="ablation">
+    <caption>Ablation C: prefill chunk size</caption>
+    <tbody>
+      <tr><th scope="row">Question</th><td>How many prompt tokens should the engine read per step?</td></tr>
+      <tr><th scope="row">We changed</th><td>The chunk size: 2K, 4K, 8K, 16K tokens. 32K was tried.</td></tr>
+      <tr><th scope="row">Kept fixed</th><td>vLLM, tensor parallelism over 8 GPUs, BF16, kernels, items.</td></tr>
+      <tr><th scope="row">Expected</th><td>Each chunk reads 233 GiB of weights again and has a fixed cost (Eqs. 17–19). So the time should fall with the number of chunks and level off when there are few. Larger chunks need more working memory.</td></tr>
+      <tr><th scope="row">Measured</th><td>Time to first token: 10.60, 8.30, 7.10, 6.78 s. Request time at 16K: 0.655× [0.648, 0.659], and 0.654× [0.646, 0.658] in the run on 1,008 items. With 32K chunks a 256K prompt did not fit.</td></tr>
+      <tr><th scope="row">Accuracy</th><td>No correct → wrong change on 180, 360<sup>†</sup> and 1,008 items. Three wrong → correct on 1,008 items.</td></tr>
+      <tr><th scope="row">Decision</th><td>16K chunks. This is <span class="cfg">TP8-16K</span>.</td></tr>
+    </tbody>
+  </table>
+</div>
+    <p class="prose"><strong>Next.</strong> All changes so far left the weights as they are. The usual advice for a model that is too large is to store it with fewer bits. We test whether this helps further (Step 6).</p>
+  </div>
+</section>
+
+<section id="step-6">
+  <div class="wrap">
+    <h2><span class="stepno">Step 6 of 8</span>Does lower precision help?</h2>
+    <div class="answer"><p><span class="lead">What we found</span>Lower precision frees memory: the cache capacity grows 2.4× to 6.4×. On this GPU it gives at most 9.5% speed. And it changes answers: two of the three settings with lower-precision weights fail the acceptance rule. We keep BF16 on eight GPUs.</p></div>
+    
+<figure class="fig" id="fig-29">
+  <a class="plate" href="figs/fig29_precision_time.png"><img src="figs/fig29_precision_time.png" alt="Figure 29: Precision settings: request time against each setting&#x27;s own reference" width="1430" height="585" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 29 <a href="figs/fig29_precision_time.pdf">PDF</a><a href="figs/fig29_precision_time.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Precision settings: request time against each setting's own reference,</strong> with 95% intervals. Below 1 is faster. Two rows also change a second setting, as marked.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>Only Int4 weights were faster than their reference, by 9.5%. FP8 weights were slower on this GPU, which has no FP8 arithmetic.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-30">
+  <a class="plate" href="figs/fig30_score_change.png"><img src="figs/fig30_score_change.png" alt="Figure 30: Change in mean score against the reference" width="1430" height="743" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 30 <a href="figs/fig30_score_change.pdf">PDF</a><a href="figs/fig30_score_change.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Change in mean score against the reference,</strong> same items. Every interval includes zero. Rows with [0, 0] had no item change its score.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>The mean score does not show the damage: every interval includes zero.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-31">
+  <a class="plate" href="figs/fig31_flips.png"><img src="figs/fig31_flips.png" alt="Figure 31: Answers that changed, of 360 items" width="1430" height="634" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 31 <a href="figs/fig31_flips.pdf">PDF</a><a href="figs/fig31_flips.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Answers that changed, of 360 items.</strong> Red: correct before, wrong after. Blue: wrong before, correct after. The right column is the count of fully correct items. Int4 loses three and gains three, so its count equals the reference's 340.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>Int4 weights lost three correct answers and gained three others, so the count of correct answers stayed at 340.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-32">
+  <a class="plate" href="figs/fig32_category_gate.png"><img src="figs/fig32_category_gate.png" alt="Figure 32: Lowest category ratio of each configuration" width="1430" height="644" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 32 <a href="figs/fig32_category_gate.pdf">PDF</a><a href="figs/fig32_category_gate.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Lowest category ratio of each configuration.</strong> Every configuration with 16-bit weights is at 1.000. Two of the three settings with lower-precision weights fall below the 0.99 line.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>The category ratio is the check that found the losses: question answering fell to 0.953 with Int4 weights and to 0.984 with FP8 weights on four GPUs.</p></div>
+  </figcaption>
+</figure>
+    
+<div class="tablewrap">
+  <table class="ablation">
+    <caption>Ablation D: precision of weights and cache</caption>
+    <tbody>
+      <tr><th scope="row">Question</th><td>The model fits in 16 bits. Do fewer bits for the weights or the cache help?</td></tr>
+      <tr><th scope="row">We changed</th><td>Weights: BF16 to Int4 (GPTQ); to FP8 on the text layers; to FP8 on two replicas of four GPUs. Cache: BF16 to FP8; offload to main memory.</td></tr>
+      <tr><th scope="row">Kept fixed</th><td>vLLM and the chunk size of each setting's reference. Two settings change a second thing: the FP8 cache run uses Triton attention, and the four-GPU replicas use tensor parallelism over 4 GPUs instead of 8.</td></tr>
+      <tr><th scope="row">Expected</th><td>14.6 to 21.8 GiB freed per GPU (Eq. 20), so more cache. Faster only if a step is limited by reading weights and the GPU computes in the low-precision format. The A100 has no FP8 arithmetic.</td></tr>
+      <tr><th scope="row">Measured</th><td>Time: Int4 0.905×; FP8 text layers 1.083×; FP8 cache 1.355×; FP8 2×TP4 2.744×; offload 1.004×. Cache capacity: 2.4× to 6.4× that of <span class="cfg">TP8-16K</span>.</td></tr>
+      <tr><th scope="row">Accuracy</th><td>Int4: 3 correct → wrong, 3 wrong → correct, QA ratio 0.953. FP8 2×TP4: 2 and 1, QA ratio 0.984. FP8 text layers: 1 and 1, lowest ratio 0.996. FP8 cache and offload: no correct → wrong.</td></tr>
+      <tr><th scope="row">Decision</th><td>Stay with BF16 on eight GPUs. Use lower precision when memory is the limit, and then check every category and count the flips.</td></tr>
+    </tbody>
+  </table>
+</div>
+    <p class="prose"><strong>Next.</strong> All tuning so far used 128K prompts, and the model supports 256K. We look at what changes when the prompt grows (Step 7).</p>
+  </div>
+</section>
+
+<section id="step-7">
+  <div class="wrap">
+    <h2><span class="stepno">Step 7 of 8</span>What changes with longer prompts?</h2>
+    <div class="answer"><p><span class="lead">What we found</span>Time grows faster than the prompt: each doubling costs 2.2× to 2.8×, and a 256K request takes 19.83 s. A sparse-attention budget must grow with the prompt. A fixed 1,024 tokens lost 22.5 points at 256K; a budget of T/32 lost none.</p></div>
+    
+<figure class="fig" id="fig-33">
+  <a class="plate" href="figs/fig33_context_time.png"><img src="figs/fig33_context_time.png" alt="Figure 33: Request time against prompt length" width="1430" height="535" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 33 <a href="figs/fig33_context_time.pdf">PDF</a><a href="figs/fig33_context_time.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Request time against prompt length,</strong> on logarithmic axes. The lower dashed line shows growth in proportion to the length, the upper one growth with its square. <span class="cfg">TP8-16K</span> bends from the first towards the second. <span class="cfg">HF layer split</span> was run at two lengths.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>Each doubling of the prompt costs more than the one before: 2.20×, 2.41×, then 2.84×.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-34">
+  <a class="plate" href="figs/fig34_sparse_budget.png"><img src="figs/fig34_sparse_budget.png" alt="Figure 34: One sparse-attention method with two budget rules" width="1430" height="456" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 34 <a href="figs/fig34_sparse_budget.pdf">PDF</a><a href="figs/fig34_sparse_budget.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>One sparse-attention method with two budget rules,</strong> on two needle-retrieval tasks (80, 40 and 80 items). Scores are relative to attention over all tokens at the same length. The labels under the axis give the share of the prompt that 1,024 tokens cover.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>A sparse-attention budget has to grow with the prompt. A fixed 1,024 tokens lost 22.5 points at 256K; a budget of T/32 lost none.</p></div>
+  </figcaption>
+</figure>
+    
+<div class="tablewrap">
+  <table class="ablation">
+    <caption>Ablation E: prompt length and attention budget</caption>
+    <tbody>
+      <tr><th scope="row">Question</th><td>What changes when the prompt grows from 32K to 256K?</td></tr>
+      <tr><th scope="row">We changed</th><td>Prompt length: 32K, 64K, 128K, 256K on <span class="cfg">TP8-16K</span>. Sparse attention (Quest): a fixed budget of 1,024 tokens, or a budget of T/32.</td></tr>
+      <tr><th scope="row">Kept fixed</th><td>For the sweep: configuration and kernels. For the budget test: model, the two tasks, and attention over all tokens at the same length as the reference.</td></tr>
+      <tr><th scope="row">Expected</th><td>Each doubling costs between 2× and 4× (Eq. 21). A fixed budget covers 3.1% of a 32K prompt and 0.39% of a 256K prompt (Eq. 22).</td></tr>
+      <tr><th scope="row">Measured</th><td>1.32, 2.90, 6.98, 19.83 s; doublings of 2.20×, 2.41×, 2.84×.</td></tr>
+      <tr><th scope="row">Accuracy</th><td>Fixed budget: −1.25, −7.50, −22.50 points at 32K, 128K, 256K. Budget of T/32: −1.25, 0.00, 0.00.</td></tr>
+      <tr><th scope="row">Decision</th><td>Plan with close to 3× per doubling above 128K. Set an attention budget as a share of the prompt, and test it at the longest prompt you serve.</td></tr>
+    </tbody>
+  </table>
+</div>
+    <p class="prose"><strong>Next.</strong> One request is now tuned. The last question is how to serve many of them (Step 8).</p>
+  </div>
+</section>
+
+<section id="step-8">
+  <div class="wrap">
+    <h2><span class="stepno">Step 8 of 8</span>How to serve more requests?</h2>
+    <div class="answer"><p><span class="lead">What we found</span>For long prompts, running several requests together does not raise the throughput: 321 against 329 requests per hour, at four times the wait. A second node as a replica gives 1.88×. Where a prompt gets many answers, decoding several of them together does help.</p></div>
+    
+<figure class="fig" id="fig-35">
+  <a class="plate" href="figs/fig35_throughput_latency.png"><img src="figs/fig35_throughput_latency.png" alt="Figure 35: Throughput against latency" width="1430" height="713" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 35 <a href="figs/fig35_throughput_latency.pdf">PDF</a><a href="figs/fig35_throughput_latency.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Throughput against latency,</strong> 128K prompts. Grey lines are Eq. (3) for 1, 2 and 4 requests at a time. Queue depth 4 means four requests at a time: it has four times the latency at the same throughput. A second node doubles the requests in progress at the same latency.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>For long prompts, four requests at a time give the same throughput at four times the wait. A second node raises the throughput at the same wait.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-36">
+  <a class="plate" href="figs/fig36_output_length.png"><img src="figs/fig36_output_length.png" alt="Figure 36: Request time against answer length" width="1430" height="525" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 36 <a href="figs/fig36_output_length.pdf">PDF</a><a href="figs/fig36_output_length.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Request time against answer length,</strong> calculated with Eq. (2) from each configuration's measured time to first token and time per output token. Our measurements are near the dashed line. Everything to its right is a projection that assumes a constant time per token.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>TP4×PP2 is faster only for short answers. Above about 361 output tokens, TP8-16K is faster.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-37">
+  <a class="plate" href="figs/fig37_replicas.png"><img src="figs/fig37_replicas.png" alt="Figure 37: A second node as a second replica" width="1430" height="367" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 37 <a href="figs/fig37_replicas.pdf">PDF</a><a href="figs/fig37_replicas.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>A second node as a second replica.</strong> Throughput rises 1.88× with twice the GPUs. The dashed mark is exact doubling.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>A second node as a second replica gives 1.88× the throughput, with the same latency and the same output.</p></div>
+  </figcaption>
+</figure>
+    
+<div class="tablewrap">
+  <table class="ablation">
+    <caption>Ablation F: concurrency, other splits, replicas</caption>
+    <tbody>
+      <tr><th scope="row">Question</th><td>One request is fast. How do we finish more requests per hour?</td></tr>
+      <tr><th scope="row">We changed</th><td>Requests at a time: 1 or 4, on <span class="cfg">TP8-2K</span>. Split: TP4×PP2, and expert parallel, against <span class="cfg">TP8-16K</span>. Nodes: one or two, with one replica each. On <span class="cfg">HF pipeline</span>: 1, 8 or 17 sequences decoded together.</td></tr>
+      <tr><th scope="row">Kept fixed</th><td>BF16 weights. 128K prompts for the first three. 16K chunks for splits and replicas.</td></tr>
+      <tr><th scope="row">Expected</th><td>More requests at a time help only where one request leaves GPUs idle (Eq. 23). Prefill at 128K does not; decode of one sequence on a pipeline does. Replicas scale with the number of nodes.</td></tr>
+      <tr><th scope="row">Measured</th><td>Four at a time: 321.0 against 328.8 requests per hour, 4.03× the latency. TP4×PP2: 0.950×. Expert parallel: 0.985×. Two replicas: 1.88× the throughput. Eight sequences decoded together: step from 161 to 54 ms.</td></tr>
+      <tr><th scope="row">Accuracy</th><td>No correct → wrong change with four at a time (180 items) or with the two splits (360 items). Replicas and joint decoding: identical output tokens (60 of 60; 17 of 17<sup>†</sup>).</td></tr>
+      <tr><th scope="row">Decision</th><td>Do not run long prompts together. Use TP4×PP2 only for prompts up to 135K with short answers. Use a second node as a replica. For decode-heavy work, decode several sequences together and keep CPU work out of the token loop.</td></tr>
+    </tbody>
+  </table>
+</div>
+    <p class="prose"><strong>Next.</strong> All six levers are now tested. Section 12 puts the results side by side.</p>
+  </div>
+</section>
+
+<section id="results">
+  <div class="wrap">
+    <h2>All results in one place</h2>
+    <div class="answer"><p><span class="lead">Summary of the results</span>Three changes of execution made a request about 15× faster and lost no correct answer on the items we checked. Lower precision gave cache capacity and cost accuracy. Our data contain no configuration that trades accuracy for a faster request.</p></div>
+    
+<figure class="fig" id="fig-38">
+  <a class="plate" href="figs/fig38_lever_ledger.png"><img src="figs/fig38_lever_ledger.png" alt="Figure 38: Every change against its own reference" width="1430" height="901" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 38 <a href="figs/fig38_lever_ledger.pdf">PDF</a><a href="figs/fig38_lever_ledger.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Every change against its own reference,</strong> on the same items, sorted by time ratio. The reference is <span class="cfg">TP8-2K</span> or <span class="cfg">TP8-16K</span>, as given in brackets. Blue is faster and red is slower. The right column gives the number of answers that went from correct to wrong.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>All gains without an accuracy cost came from execution. The only changes that lost correct answers were the ones that lowered the precision of the weights.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-39">
+  <a class="plate" href="figs/fig39_pareto_ttft_decode.png"><img src="figs/fig39_pareto_ttft_decode.png" alt="Figure 39: Time to first token against decode speed" width="1430" height="634" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 39 <a href="figs/fig39_pareto_ttft_decode.pdf">PDF</a><a href="figs/fig39_pareto_ttft_decode.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Time to first token against decode speed,</strong> 128K prompts. Better is to the left and up. The blue line is the Pareto front. Decode speeds of 101 to 102 tokens per second cannot be told apart in our data.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>TP8-16K sits at the corner of the front: an earlier first token costs decode speed, and a faster decode costs seconds to the first token.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-40">
+  <a class="plate" href="figs/fig40_pareto_accuracy.png"><img src="figs/fig40_pareto_accuracy.png" alt="Figure 40: Request time against accuracy" width="1430" height="594" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 40 <a href="figs/fig40_pareto_accuracy.pdf">PDF</a><a href="figs/fig40_pareto_accuracy.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Request time against accuracy.</strong> Better is to the left and up. Each point is one configuration. The vertical position is its lowest category ratio, from its own accuracy screen of 180 or 360 items.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>No configuration trades accuracy for speed in our data. The fastest runs all have 16-bit weights and keep every category at 1.000.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-41">
+  <a class="plate" href="figs/fig41_pareto_capacity.png"><img src="figs/fig41_pareto_capacity.png" alt="Figure 41: Request time against cache capacity" width="1430" height="575" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 41 <a href="figs/fig41_pareto_capacity.pdf">PDF</a><a href="figs/fig41_pareto_capacity.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Request time against cache capacity</strong><sup>†</sup>. Better is to the left and up. This is the only pair of goals where lower precision reaches the front: FP8 weights hold 4.7× the tokens of <span class="cfg">TP8-16K</span> at 1.6× its request time.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>Cache capacity is the one goal where lower precision reaches the front: FP8 weights hold 4.7× the tokens at 1.6× the request time.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-42">
+  <a class="plate" href="figs/fig42_gpu_hours.png"><img src="figs/fig42_gpu_hours.png" alt="Figure 42: GPU-hours per 1,000 requests with 128K prompts" width="1430" height="674" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 42 <a href="figs/fig42_gpu_hours.pdf">PDF</a><a href="figs/fig42_gpu_hours.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>GPU-hours per 1,000 requests with 128K prompts.</strong> A cross marks a configuration that fails the accuracy check. Two replicas cost slightly more per request than one node (16.7 against 15.8), because the scaling was 1.88× and not 2×.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>With one request at a time, the fastest configuration is also the cheapest: 15.8 GPU-hours per 1,000 requests for TP8-16K.</p></div>
+  </figcaption>
+</figure>
+  </div>
+</section>
+
+<section id="decide">
+  <div class="wrap">
+    <h2>What to do with your GPUs</h2>
+    <p class="prose">The results as advice for a reader with a different model or a different number of GPUs:
+    the order of work, a decision table, and a memory check for other models.</p>
+    
+<figure class="fig" id="fig-43">
+  <a class="plate" href="figs/fig43_order_of_work.png"><img src="figs/fig43_order_of_work.png" alt="Figure 43: The order of work" width="1414" height="1116" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 43 <a href="figs/fig43_order_of_work.pdf">PDF</a><a href="figs/fig43_order_of_work.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>The order of work.</strong> Left: the steps. Right: what each step gave in this study. Shaded boxes are checks. The arrow on the left is the path when 16-bit weights do not fit: lower precision is then necessary, and the accuracy check is the first thing to run after it.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>The order of work we recommend, with what each step gave in this study.</p></div>
+  </figcaption>
+</figure>
+    <div class="tablewrap">
+      <table class="decide">
+        <caption>Decisions supported by this case study, for a 122B MoE model on 40 GB GPUs</caption>
+        <thead><tr><th scope="col">If you have…</th><th scope="col">Deciding limit</th><th scope="col">What to do, and what it gave here</th><th scope="col">Accuracy evidence</th></tr></thead>
+        <tbody>
+        <tr><th scope="row">One 40 GB GPU</th><td>memory</td><td>The model cannot be loaded: even with 4 bits the weights are 58 to 65 GiB. Use a smaller model (Figure 44) or more GPUs.</td><td>none needed</td></tr>
+        <tr><th scope="row">Two 40 GB GPUs</th><td>memory</td><td>Only 4-bit weights could fit on paper (29 to 33 GiB per GPU, which leaves 7 to 10 GiB). Not tested.</td><td>Int4 failed the accuracy check on eight GPUs: QA ratio 0.953, 3 answers lost of 360</td></tr>
+        <tr><th scope="row">Four 40 GB GPUs</th><td>memory</td><td>8-bit weights fit (29.1 GiB per GPU). FP8 on four GPUs ran with 128K prompts: 19.87 s per request. 256K not tested.</td><td>failed the accuracy check: QA ratio 0.984, 2 answers lost of 360</td></tr>
+        <tr><th scope="row">Eight GPUs, prompts up to 256K</th><td>time</td><td>BF16, tensor parallelism, 16K chunks (<span class="cfg">TP8-16K</span>): 7.23 s at 128K, 19.83 s at 256K, 14.89× faster than the baseline.</td><td>0 lost of 1,008 against 2K chunks, which matched the baseline's score on 60 items<sup>†</sup></td></tr>
+        <tr><th scope="row">Eight GPUs, prompts up to 135K, short answers</th><td>time</td><td>TP4×PP2: 0.950× the time of <span class="cfg">TP8-16K</span>, 534.5 requests per hour. Calculated to be slower for answers above about 360 tokens.</td><td>0 lost of 360</td></tr>
+        <tr><th scope="row">A need for the exact output of the old runner</th><td>accuracy</td><td>Run the layer split as a pipeline: 2.37× at 128K (2.22× on full item time), 4.20× on the 32K operational run.</td><td>identical tokens on 60 of 60</td></tr>
+        <tr><th scope="row">Many answers per prompt (decode-heavy work)</th><td>time</td><td>Decode several sequences together and keep CPU work out of the token loop: decode step 161 → 54 ms.</td><td>identical tokens on 17 of 17<sup>†</sup></td></tr>
+        <tr><th scope="row">A second node</th><td>throughput</td><td>Run a second replica: 955.6 against 507.4 requests per hour (1.88×), same latency.</td><td>identical tokens on 60 of 60</td></tr>
+        <tr><th scope="row">Many long prompts to hold at once</th><td>memory</td><td>Lower precision gives cache: 4.7× the tokens with FP8 weights, 2.4× with an FP8 cache, at 1.6× and 2.1× the request time. Not tested under load.</td><td>FP8 weights, text layers: 1 lost of 360, passes; FP8 cache: 0 lost</td></tr>
+        <tr><th scope="row">Prompts above 128K with sparse attention</th><td>accuracy</td><td>Set the budget as a share of the prompt: T/32 lost nothing at 256K. A fixed 1,024 tokens lost 22.5 points.</td><td>two retrieval tasks, 80 items at 256K</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="tablewrap">
+      <table>
+        <caption>What our results say not to rely on</caption>
+        <tbody>
+        <tr><th scope="row">Running long prompts together</th><td>Four at a time gave 321 against 329 requests per hour and 4× the wait.</td></tr>
+        <tr><th scope="row">FP8 for speed on an A100</th><td>8.3% slower: this GPU has no FP8 arithmetic.</td></tr>
+        <tr><th scope="row">Peak memory and <code>nvidia-smi</code></th><td>Peak memory is the same in every run. The utilization reading was 91% while 3% of the time was computation.</td></tr>
+        <tr><th scope="row">Comparing engines at different chunk sizes</th><td>An 18% gap between two engines disappeared at equal chunk size.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    
+<figure class="fig" id="fig-44">
+  <a class="plate" href="figs/fig44_fit_grid.png"><img src="figs/fig44_fit_grid.png" alt="Figure 44: Which model fits on which hardware" width="1430" height="660" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 44 <a href="figs/fig44_fit_grid.pdf">PDF</a><a href="figs/fig44_fit_grid.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Which model fits on which hardware.</strong> Dark cells were measured in this study. Light cells are estimates from the memory calculation and were not run. The first column gives the weights, the second the estimated need per GPU for one 256K prompt.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>The memory calculation of Step 1, repeated for other models: a 9B model fits on one GPU, and models above 100B need all eight.</p></div>
+  </figcaption>
+</figure>
+  </div>
+</section>
+
+<section id="more">
+  <div class="wrap">
+    <h2>More figures from the appendix</h2>
+    
+<figure class="fig" id="fig-45">
+  <a class="plate" href="figs/fig45_all_times.png"><img src="figs/fig45_all_times.png" alt="Figure 45: Median request time of every run with a 128K prompt" width="1430" height="971" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 45 <a href="figs/fig45_all_times.pdf">PDF</a><a href="figs/fig45_all_times.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Median request time of every run with a 128K prompt,</strong> slowest first. Grey markers are the two references.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>Every 128K timing in one chart, from 105.89 s for the baseline to 6.89 s.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-46">
+  <a class="plate" href="figs/fig46_per_task_speedup.png"><img src="figs/fig46_per_task_speedup.png" alt="Figure 46: HF pipeline on the operational 32K run, by task" width="1430" height="634" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 46 <a href="figs/fig46_per_task_speedup.pdf">PDF</a><a href="figs/fig46_per_task_speedup.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong><span class="cfg">HF pipeline</span> on the operational 32K run, by task.</strong> Bars are ratios of median item times with bootstrap intervals. The two numbers after each bar are the medians. The two runners processed different items.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>On the operational run the pipeline is 3.49× to 5.91× faster on each of the nine tasks.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-47">
+  <a class="plate" href="figs/fig47_per_task_score.png"><img src="figs/fig47_per_task_score.png" alt="Figure 47: Score difference between the two Hugging Face runners on the operational run, by task" width="1430" height="634" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 47 <a href="figs/fig47_per_task_score.pdf">PDF</a><a href="figs/fig47_per_task_score.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Score difference between the two Hugging Face runners on the operational run, by task.</strong> Every interval includes zero. The two QA tasks have 14 baseline items each and wide intervals.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>The score difference between the two Hugging Face runners is within its interval on every task.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-48">
+  <a class="plate" href="figs/fig48_scout_prefill.png"><img src="figs/fig48_scout_prefill.png" alt="Figure 48: The pipeline on a second model" width="1430" height="396" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 48 <a href="figs/fig48_scout_prefill.pdf">PDF</a><a href="figs/fig48_scout_prefill.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>The pipeline on a second model:</strong> prefill time on Llama-4-Scout.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>The pipeline also works on a second model: prefill on Llama-4-Scout fell from 54.99 s to 13.17 s.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-49">
+  <a class="plate" href="figs/fig49_kernel_mix.png"><img src="figs/fig49_kernel_mix.png" alt="Figure 49: What the compute kernels are" width="1430" height="387" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 49 <a href="figs/fig49_kernel_mix.pdf">PDF</a><a href="figs/fig49_kernel_mix.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>What the compute kernels are,</strong> on <span class="cfg">HF layer split</span>. The mix on the pipeline is within 1.2 points of this in every category.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>A quarter of the compute time is spent in many small normalization and elementwise kernels, which is where launch gaps add up.</p></div>
+  </figcaption>
+</figure>
+<figure class="fig" id="fig-50">
+  <a class="plate" href="figs/fig50_roof_share.png"><img src="figs/fig50_roof_share.png" alt="Figure 50: Share of the eight-GPU compute limit reached in prefill, and of the bandwidth limit reached in decode" width="1430" height="486" loading="lazy"></a>
+  <figcaption>
+    <p class="no">Figure 50 <a href="figs/fig50_roof_share.pdf">PDF</a><a href="figs/fig50_roof_share.png">PNG</a></p>
+    <div class="col"><h4>What it shows</h4><p><strong>Share of the eight-GPU compute limit reached in prefill, and of the bandwidth limit reached in decode,</strong> when attention and cache reads are counted<sup>†</sup>.</p></div>
+    <div class="col why"><h4>Why it matters</h4><p>With attention and cache reads counted, the tuned configuration uses about a third of the node&#x27;s peak compute in prefill.</p></div>
+  </figcaption>
+</figure>
+  </div>
+</section>
+
+<section id="cite">
+  <div class="wrap">
+    <h2>Cite</h2>
+    <pre class="bib">@misc{bigmodel_fixedgpus,
+  title  = {Big Model, Fixed GPUs: How to Make It Fit, Make It Fast, and Keep It Accurate},
+  author = {AUTHORS TO BE ADDED},
+  year   = {2026},
+  note   = {arXiv identifier to be added}
+}</pre>
+    <h3>Files</h3>
+    <ul class="filelist">
+      <li><a href="Big_Model_Fixed_GPUs.pdf">The paper</a> (PDF, 50 figures)</li>
+      <li><a href="Big_Model_Fixed_GPUs_figures.zip">All figures</a> as PDF and PNG, numbered as in the paper, with an index of captions (zip)</li>
+      <li><a href="film/Big_Model_Fixed_GPUs_film.mp4">The film</a> (3:55, MP4, 1080p, no sound)</li>
+    </ul>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <p>Figure, equation and section numbers on this page are those of the paper. Captions, step answers and
+    tables are taken from the paper sources.</p>
+    <p>This is a case study of one model on one type of GPU. The exact numbers will differ on other models and
+    other hardware.</p>
+    <p>Set in Source Serif 4 and Inter, both under the SIL Open Font License (see <a href="assets/fonts/LICENSE-SourceSerif4.txt">licence</a>, <a href="assets/fonts/LICENSE-Inter.txt">licence</a>).</p>
+  </div>
+</footer>
+
+<script src="assets/site.js" defer></script>
+</body>
+</html>

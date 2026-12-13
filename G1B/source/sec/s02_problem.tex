@@ -1,0 +1,172 @@
+\section{The problem and the terms}
+\label{sec:problem}
+
+This section defines the terms we use, states the problem as one formula, and lists the levers we study.
+
+\subsection{Terms}
+\label{sec:terms}
+
+Table~\ref{tab:terms} lists the terms that appear in every section. Terms that belong to one step, such as
+the ways to split a model across GPUs, are defined in that step.
+
+\begin{table}[!htb]
+\centering\small
+\renewcommand{\arraystretch}{1.22}
+\caption{Terms used in this paper.}
+\label{tab:terms}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash\bfseries}p{2.9cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\normalfont Term & Meaning \\
+\midrule
+Token & A piece of text, usually a word or part of a word. Prompt and answer lengths are counted in tokens. \\
+Prompt, context length & The prompt is the input text of a request. Its length in tokens is the context
+length. K means 1,024, so a 128K prompt has about 131,000 tokens. \\
+Prefill & The first phase of a request. The model reads the whole prompt. Prefill ends when the first output
+token appears. \\
+Decode & The second phase. The model writes the answer, one token per step. \\
+TTFT & Time to first token: how long prefill takes. \\
+TPOT & Time per output token: the average time of one decode step. \\
+Weights & The parameters of the model. All of them must be in GPU memory before a request can run. \\
+Precision & The number of bits that store one number. BF16 is a 16-bit floating-point format, FP8 is an
+8-bit floating-point format, and Int4 is a 4-bit integer format. Storing weights with fewer bits is called
+quantization. \\
+KV cache & For every token it has read, each attention layer keeps two vectors, a key and a value. Later
+tokens reuse them. This cache grows with the length of the prompt. \\
+Cache capacity & The number of tokens whose keys and values fit in the memory set aside for the KV cache. \\
+Engine & The software that loads the model and runs requests. We use Hugging Face Transformers and
+vLLM~\cite{vllm}. \\
+Kernel & One small program that runs on the GPU, for example one matrix multiplication. One step of the
+model runs many kernels. \\
+Node, replica & A node is one server; ours has eight GPUs. A replica is one complete copy of the model
+that serves requests on its own. \\
+Configuration & One complete choice of settings: engine, split across GPUs, chunk size, precision, and so
+on. \\
+Reference & The configuration that a change is compared with. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{The problem as one formula}
+\label{sec:formula}
+
+We choose a configuration $c$. Two things are given and cannot be chosen. The first is the hardware: $G$ GPUs
+with $U$ bytes of usable memory each. The second is the workload: the longest prompt has $T_{\max}$ tokens,
+and an answer has $n_{\mathrm{out}}$ tokens. We look for the configuration with the shortest request time
+that respects three limits:
+\begin{equation}
+\begin{aligned}
+\min_{c}\quad & t(c) && \text{goal: the shortest request time}\\
+\text{subject to}\quad & M_g(c)\le U\ \ \text{on every GPU } g && \text{Limit 1: memory}\\
+& T_{\max}+n_{\mathrm{out}}\le T_{\mathrm{cap}}(c) && \text{Limit 2: cache}\\
+& \rho_k(c)\ge 1-\varepsilon\ \ \text{in every task category } k && \text{Limit 3: accuracy}
+\end{aligned}
+\label{eq:problem}
+\end{equation}
+Table~\ref{tab:symbols} explains the symbols, and Figure~\ref{fig:problem} shows the same statement as a
+picture, filled in with the numbers of the configuration we end with.
+
+\begin{table}[!htb]
+\centering\small
+\renewcommand{\arraystretch}{1.18}
+\caption{Symbols in Eq.~\eqref{eq:problem}, with their values in our case.}
+\label{tab:symbols}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{1.5cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{4.9cm}@{}}
+\toprule
+Symbol & Meaning & In our case \\
+\midrule
+$c$ & A configuration: one value for every setting we can change & see Figure~\ref{fig:levers} \\
+$G$ & Number of GPUs & 8 \\
+$U$ & Usable memory on one GPU & 39.5\pre~GiB of the 40~GB card \\
+$M_g(c)$ & Memory used on GPU $g$ & 36.0~GiB for a 256K prompt \\
+$T_{\max}$ & Longest prompt, in tokens & 262,144 (256K) \\
+$n_{\mathrm{out}}$ & Tokens in one answer & about 43 \\
+$T_{\mathrm{cap}}(c)$ & Cache capacity, in tokens & 338,250\pre \\
+$t(c)$ & Time of one request & 7.23~s for a 128K prompt \\
+$\rho_k(c)$ & Score in task category $k$, divided by the reference score on the same items & 1.000 in all
+four categories \\
+$\varepsilon$ & The accuracy loss we accept in a category & 0.01 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\figw{fig_schem_problem}{\textbf{Eq.~\eqref{eq:problem} as a picture.} We choose the settings on the left.
+The goal and the three limits are on the right, with the values of the final configuration
+(\cfg{TP8-16K}).}{problem}
+
+Writing the problem this way does two things for us. First, it shows that the three questions of the
+introduction are one problem: Limits 1 and 2 are the Fit question, the objective $t(c)$ is the Speed
+question, and Limit 3 is the Accuracy question. Second, it gives the order of work. Memory comes first,
+because a configuration that breaks Limit 1 or 2 does not run at all. Speed comes next. Accuracy is checked
+after every change, because some levers change the arithmetic of the model and so can change its answers.
+
+\subsection{The six levers}
+\label{sec:levers}
+
+A lever is a setting we can change. Figure~\ref{fig:levers} lists the six groups of levers in this study.
+For each group it gives the options we tried, what the lever should improve, and what it may cost. The last
+column says which step tests it.
+
+\begin{figure}[!htb]
+\centering
+\begin{tikzpicture}[font=\sffamily\footnotesize,
+  lever/.style={draw=black!45,rounded corners=2pt,fill=black!4,align=left,text width=6.75cm,inner sep=4pt,minimum height=1.28cm,anchor=west},
+  good/.style={draw=green!40!black,fill=green!9,rounded corners=2pt,inner sep=3pt,minimum height=0.5cm,anchor=west,font=\sffamily\scriptsize},
+  cost/.style={draw=red!55!black,fill=red!7,rounded corners=2pt,inner sep=3pt,minimum height=0.5cm,anchor=west,font=\sffamily\scriptsize},
+  none/.style={draw=black!30,fill=white,rounded corners=2pt,inner sep=3pt,minimum height=0.5cm,anchor=west,font=\sffamily\scriptsize,text=black!60},
+  hdr/.style={font=\sffamily\scriptsize\bfseries,text=black!65,anchor=west},
+  stp/.style={anchor=west,font=\sffamily\scriptsize,text=black!80},
+  arr/.style={-{Stealth[length=4pt]},draw=black!55,line width=0.5pt}]
+\def\xg{7.5}\def\xc{11.1}\def\xs{14.65}
+\node[hdr] at (0,0.82) {LEVER and the options we tried};
+\node[hdr] at (\xg,0.82) {SHOULD IMPROVE};
+\node[hdr] at (\xc,0.82) {MAY COST};
+\node[hdr] at (\xs,0.82) {TESTED IN};
+% row 1
+\node[lever] (l1) at (0,0) {\textbf{How the model is split across the GPUs}\\{\scriptsize layer split, pipeline, tensor parallel, a mix of the two, expert parallel}};
+\draw[arr] (l1.east) -- (\xg-0.1,0);
+\node[good] at (\xg,0) {speed};
+\node[cost] at (\xc,0) {longest prompt that fits};
+\node[stp] at (\xs,0) {Steps 3, 8};
+% row 2
+\node[lever] (l2) at (0,-1.46) {\textbf{Engine settings}\\{\scriptsize CUDA graphs, attention kernel, compilation, MoE kernel}};
+\draw[arr] (l2.east) -- (\xg-0.1,-1.46);
+\node[good] at (\xg,-1.46) {speed};
+\node[none] at (\xc,-1.46) {nothing expected};
+\node[stp] at (\xs,-1.46) {Step 4};
+% row 3
+\node[lever] (l3) at (0,-2.92) {\textbf{Prefill chunk size}\\{\scriptsize 2K, 4K, 8K, 16K or 32K prompt tokens per step}};
+\draw[arr] (l3.east) -- (\xg-0.1,-2.92);
+\node[good] at (\xg,-2.92) {speed};
+\node[cost] at (\xc,-2.92) {memory};
+\node[stp] at (\xs,-2.92) {Step 5};
+% row 4
+\node[lever] (l4) at (0,-4.38) {\textbf{Numeric precision}\\{\scriptsize weights in 16, 8 or 4 bits; cache in 16 or 8 bits}};
+\draw[arr] (l4.east) -- (\xg-0.1,-4.38);
+\node[good] (g4) at (\xg,-4.38) {memory};
+\node[good,right=0.12cm of g4,anchor=west] {speed (maybe)};
+\node[cost] at (\xc,-4.38) {accuracy};
+\node[stp] at (\xs,-4.38) {Step 6};
+% row 5
+\node[lever] (l5) at (0,-5.84) {\textbf{Context length and attention budget}\\{\scriptsize prompts of 32K to 256K; attention over all tokens or a selected share}};
+\draw[arr] (l5.east) -- (\xg-0.1,-5.84);
+\node[good] at (\xg,-5.84) {speed at long context};
+\node[cost] at (\xc,-5.84) {accuracy};
+\node[stp] at (\xs,-5.84) {Step 7};
+% row 6
+\node[lever] (l6) at (0,-7.3) {\textbf{Concurrency and replicas}\\{\scriptsize 1 or 4 requests at a time; 1 or 2 nodes}};
+\draw[arr] (l6.east) -- (\xg-0.1,-7.3);
+\node[good] at (\xg,-7.3) {requests per hour};
+\node[cost] (c6) at (\xc,-7.3) {latency};
+\node[cost,right=0.12cm of c6,anchor=west] {more GPUs};
+\node[stp] at (\xs,-7.3) {Step 8};
+\end{tikzpicture}
+\caption{\textbf{The six levers.} Green: what the lever is meant to improve. Red: what it can cost. Each
+step measures both sides.}
+\label{fig:levers}
+\end{figure}
+
+Two patterns in Figure~\ref{fig:levers} shape the rest of the paper. The first three levers change how the
+work is executed. They leave the weights and the attention pattern as they are, so we expect no accuracy
+cost from them, and we test them first. The next two change what the model computes: the precision of its
+numbers, or the tokens it attends to. For those, accuracy is the expected cost. The last lever is about
+serving many requests, so it comes after a single request is fast.

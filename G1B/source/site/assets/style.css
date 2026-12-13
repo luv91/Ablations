@@ -1,0 +1,252 @@
+/* Big Model, Fixed GPUs: project page
+   Serif (Source Serif 4) carries the voice of the paper. Sans (Inter) is the voice of the figures,
+   which are drawn in Inter too. Blue is "a GPU that computes", grey is "a GPU that waits",
+   exactly as in the figures. */
+
+@font-face {
+  font-family: "Source Serif 4 Variable";
+  font-style: normal; font-display: swap; font-weight: 200 900;
+  src: url("fonts/source-serif-4-latin-wght-normal.woff2") format("woff2-variations");
+}
+@font-face {
+  font-family: "Source Serif 4 Variable";
+  font-style: italic; font-display: swap; font-weight: 200 900;
+  src: url("fonts/source-serif-4-latin-wght-italic.woff2") format("woff2-variations");
+}
+@font-face {
+  font-family: "Inter Variable";
+  font-style: normal; font-display: swap; font-weight: 100 900;
+  src: url("fonts/inter-latin-wght-normal.woff2") format("woff2-variations");
+}
+
+:root {
+  --ink: #1b2430;
+  --ink-2: #52606f;
+  --ground: #eef2f6;
+  --paper: #ffffff;
+  --line: #d3dae3;
+  --compute: #257de0;
+  --compute-deep: #1558a6;
+  --wait: #dce3eb;
+  --cost: #f47230;
+  --serif: "Source Serif 4 Variable", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+  --sans: "Inter Variable", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  --measure: 46rem;
+  --wide: 65rem;
+  --strip-h: 3.25rem;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-padding-top: calc(var(--strip-h) + 1.25rem); -webkit-text-size-adjust: 100%; }
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: var(--serif);
+  font-size: 1.125rem;
+  line-height: 1.62;
+  font-optical-sizing: auto;
+}
+
+a { color: var(--compute-deep); text-underline-offset: 0.15em; text-decoration-thickness: 1px; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 3px solid var(--compute); outline-offset: 3px; border-radius: 2px; }
+
+.wrap { max-width: var(--wide); margin: 0 auto; padding: 0 1.5rem; }
+.prose { max-width: var(--measure); }
+sup { font-size: 0.7em; line-height: 0; }
+.cfg { font-family: var(--sans); font-size: 0.92em; font-weight: 550; white-space: nowrap; }
+code { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: 0.88em; }
+
+/* ---------------------------------------------------------------- hero */
+.hero { padding: 4.5rem 0 3rem; }
+.hero h1 {
+  font-size: clamp(2.6rem, 6.4vw, 4.75rem);
+  line-height: 1.02;
+  font-weight: 640;
+  letter-spacing: -0.02em;
+  margin: 0;
+}
+.hero .subtitle {
+  font-size: clamp(1.45rem, 3vw, 2.1rem);
+  line-height: 1.2;
+  font-weight: 380;
+  margin: 0.6rem 0 0;
+  max-width: 34rem;
+}
+.hero .what {
+  font-family: var(--sans);
+  font-size: 1rem;
+  line-height: 1.5;
+  color: var(--ink-2);
+  margin: 1.5rem 0 0;
+  max-width: 40rem;
+}
+.hero .authors { font-family: var(--sans); font-size: 1rem; margin: 0.35rem 0 0; color: var(--ink-2); }
+
+.actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin: 1.75rem 0 0; padding: 0; list-style: none; }
+.actions a {
+  display: inline-block;
+  font-family: var(--sans); font-size: 0.98rem; font-weight: 550;
+  padding: 0.62rem 1.05rem;
+  border-radius: 4px;
+  text-decoration: none;
+  border: 1.5px solid var(--ink);
+  color: var(--ink);
+  background: transparent;
+}
+.actions a.primary { background: var(--ink); color: #fff; }
+.actions a:hover { background: var(--compute-deep); border-color: var(--compute-deep); color: #fff; }
+.actions .todo { font-family: var(--sans); font-size: 0.9rem; color: var(--ink-2); align-self: center; padding-left: 0.4rem; }
+
+/* the two rows of eight GPUs */
+.gpus { margin: 3.25rem 0 0; display: grid; gap: 1.1rem; max-width: 52rem; }
+.gpus .row { display: grid; grid-template-columns: minmax(0, 15rem) minmax(0, 1fr) auto; gap: 1rem; align-items: center; }
+.gpus .label { font-family: var(--sans); font-size: 0.95rem; line-height: 1.3; }
+.gpus .label b { display: block; font-weight: 600; }
+.gpus .label span { color: var(--ink-2); }
+.gpus .cells { display: grid; grid-template-columns: repeat(8, 1fr); gap: 5px; }
+.gpus .cells i { display: block; height: 2.4rem; border-radius: 4px; background: var(--wait); }
+.gpus .cells i.on { background: var(--compute); }
+.gpus .time { font-family: var(--sans); font-variant-numeric: tabular-nums; font-size: 1.5rem; font-weight: 620; white-space: nowrap; min-width: 6.2rem; }
+.gpus .time small { display: block; font-size: 0.8rem; font-weight: 450; color: var(--ink-2); }
+.gpus .note { font-family: var(--sans); font-size: 0.86rem; color: var(--ink-2); margin: 0; }
+
+/* one GPU after another: the lit cell moves along the first row, three times, then rests */
+@media (prefers-reduced-motion: no-preference) {
+  .gpus .serial i { animation: turn 3.2s steps(1, end) 3; }
+  .gpus .serial i:nth-child(1) { animation-delay: 0s; }
+  .gpus .serial i:nth-child(2) { animation-delay: 0.4s; }
+  .gpus .serial i:nth-child(3) { animation-delay: 0.8s; }
+  .gpus .serial i:nth-child(4) { animation-delay: 1.2s; }
+  .gpus .serial i:nth-child(5) { animation-delay: 1.6s; }
+  .gpus .serial i:nth-child(6) { animation-delay: 2.0s; }
+  .gpus .serial i:nth-child(7) { animation-delay: 2.4s; }
+  .gpus .serial i:nth-child(8) { animation-delay: 2.8s; }
+  @keyframes turn { 0% { background: var(--compute); } 12.5%, 100% { background: var(--wait); } }
+}
+
+/* ---------------------------------------------------------------- step strip (sticky) */
+.strip {
+  position: sticky; top: 0; z-index: 10;
+  background: var(--ground);
+  border-bottom: 1px solid var(--line);
+}
+.strip .wrap { display: flex; align-items: center; gap: 1rem; min-height: var(--strip-h); }
+.strip .side { font-family: var(--sans); font-size: 0.86rem; font-weight: 550; white-space: nowrap; color: var(--ink); text-decoration: none; }
+.strip .side:hover { text-decoration: underline; }
+.strip ol {
+  flex: 1; display: grid; grid-template-columns: repeat(8, minmax(5.2rem, 1fr)); gap: 5px;
+  list-style: none; margin: 0; padding: 0.45rem 0; overflow-x: auto; scrollbar-width: none;
+}
+.strip ol::-webkit-scrollbar { display: none; }
+.strip ol a {
+  display: block; text-align: center; white-space: nowrap;
+  font-family: var(--sans); font-size: 0.82rem; font-weight: 550; line-height: 1;
+  padding: 0.62rem 0.3rem; border-radius: 4px;
+  background: var(--wait); color: var(--ink); text-decoration: none;
+  transition: background-color 0.15s;
+}
+.strip ol a:hover { background: #c6d2df; }
+.strip ol a[aria-current="true"] { background: var(--compute); color: #fff; }
+.strip ol a b { font-weight: 700; margin-right: 0.3em; }
+
+/* ---------------------------------------------------------------- sections */
+main section { padding: 3.75rem 0 1rem; }
+main section + section { border-top: 1px solid var(--line); }
+h2 {
+  font-size: clamp(1.7rem, 3.4vw, 2.35rem); line-height: 1.15; font-weight: 620; letter-spacing: -0.01em;
+  margin: 0 0 1rem; max-width: 40rem;
+}
+h2 .stepno { display: block; font-family: var(--sans); font-size: 0.95rem; font-weight: 600; letter-spacing: 0; color: var(--compute-deep); margin-bottom: 0.35rem; }
+h3 { font-size: 1.3rem; line-height: 1.25; font-weight: 620; margin: 2.5rem 0 0.6rem; }
+p { margin: 0 0 1rem; }
+
+.answer {
+  max-width: var(--measure);
+  border-left: 4px solid var(--compute);
+  padding: 0.1rem 0 0.1rem 1.1rem;
+  margin: 1.25rem 0 2rem;
+}
+.answer p { margin: 0; }
+.answer .lead { font-family: var(--sans); font-size: 0.86rem; font-weight: 650; color: var(--compute-deep); display: block; margin-bottom: 0.2rem; }
+
+ol.observations { max-width: var(--measure); padding-left: 1.4rem; margin: 0 0 1rem; }
+ol.observations li { margin: 0 0 0.75rem; padding-left: 0.3rem; }
+ol.observations li::marker { font-family: var(--sans); font-weight: 650; color: var(--compute-deep); }
+
+/* ---------------------------------------------------------------- figures */
+figure.fig { margin: 2.25rem 0 3rem; }
+figure.fig .plate {
+  display: block; background: var(--paper); border-radius: 4px; padding: clamp(0.6rem, 2vw, 1.5rem);
+  border: 1px solid var(--line);
+}
+figure.fig img { display: block; width: 100%; height: auto; }
+figure.fig figcaption { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 0.5rem 2.5rem; margin-top: 1rem; }
+figure.fig .no { grid-column: 1 / -1; font-family: var(--sans); font-size: 0.86rem; font-weight: 600; color: var(--ink-2); margin: 0; }
+figure.fig .no a { font-weight: 500; margin-left: 0.75rem; }
+figure.fig .col p { font-family: var(--sans); font-size: 0.95rem; line-height: 1.55; margin: 0; }
+figure.fig .col h4 { font-family: var(--sans); font-size: 0.86rem; font-weight: 650; margin: 0 0 0.25rem; color: var(--ink); }
+figure.fig .why { border-left: 3px solid var(--cost); padding-left: 0.9rem; }
+
+/* ---------------------------------------------------------------- tables */
+.tablewrap { overflow-x: auto; margin: 1.25rem 0 2.25rem; background: var(--paper); border: 1px solid var(--line); border-radius: 4px; }
+table { border-collapse: collapse; width: 100%; font-family: var(--sans); font-size: 0.92rem; line-height: 1.5; }
+caption { caption-side: top; text-align: left; font-weight: 650; padding: 0.85rem 1rem 0.6rem; font-size: 0.98rem; }
+th, td { text-align: left; vertical-align: top; padding: 0.55rem 1rem; border-top: 1px solid var(--line); }
+thead th { font-weight: 650; font-size: 0.86rem; color: var(--ink-2); border-top: 0; border-bottom: 1px solid var(--line); }
+tbody th { font-weight: 650; white-space: nowrap; }
+table.ablation tbody th { width: 7.5rem; color: var(--ink-2); font-size: 0.86rem; padding-top: 0.65rem; }
+table.decide { min-width: 46rem; }
+table.decide tbody th { white-space: normal; width: 21%; }
+table.decide td:nth-child(2) { white-space: nowrap; color: var(--ink-2); width: 9%; }
+table.decide td:nth-child(3) { width: 42%; }
+table .sub th { background: var(--ground); font-weight: 650; }
+
+/* ---------------------------------------------------------------- film */
+.film video {
+  display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; margin-top: 1.5rem;
+  background: var(--ground); border: 1px solid var(--line); border-radius: 8px;
+}
+.film .meta { font-family: var(--sans); font-size: 0.92rem; color: var(--ink-2); margin: 0.7rem 0 0; }
+.film details { margin: 1.1rem 0 1.5rem; font-family: var(--sans); font-size: 0.95rem; line-height: 1.5; }
+.film summary { cursor: pointer; font-weight: 620; width: fit-content; }
+.film .scenes { list-style: none; margin: 0.9rem 0 0; padding: 0; max-width: 56rem; }
+.film .scenes li { display: grid; grid-template-columns: 3rem 1fr; gap: 0.75rem; padding: 0.4rem 0; border-top: 1px solid var(--line); }
+.film .scenes a { font-weight: 620; font-variant-numeric: tabular-nums; }
+.film .scenes .cap { color: var(--ink-2); }
+
+/* ---------------------------------------------------------------- cite and footer */
+pre.bib {
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: 0.85rem; line-height: 1.55;
+  background: var(--paper); border: 1px solid var(--line); border-radius: 4px; padding: 1rem 1.15rem; overflow-x: auto; max-width: var(--measure);
+}
+.filelist { font-family: var(--sans); font-size: 0.98rem; padding-left: 1.2rem; max-width: var(--measure); }
+.filelist li { margin-bottom: 0.4rem; }
+footer { border-top: 1px solid var(--line); margin-top: 3rem; padding: 2rem 0 3.5rem; font-family: var(--sans); font-size: 0.86rem; color: var(--ink-2); }
+footer p { max-width: var(--measure); margin: 0 0 0.5rem; }
+
+/* ---------------------------------------------------------------- small screens */
+@media (max-width: 760px) {
+  body { font-size: 1.05rem; }
+  .hero { padding: 2.75rem 0 2rem; }
+  .gpus .row { grid-template-columns: 1fr; gap: 0.4rem; }
+  .gpus .cells i { height: 1.9rem; }
+  .gpus .time small { display: inline; margin-left: 0.4rem; }
+  .strip .side { display: none; }
+  .strip ol { grid-template-columns: repeat(8, 5.6rem); }
+  figure.fig figcaption { grid-template-columns: 1fr; }
+  main section { padding-top: 2.75rem; }
+  th, td { padding: 0.5rem 0.7rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+
+@media print {
+  .strip { position: static; }
+  body { background: #fff; }
+}

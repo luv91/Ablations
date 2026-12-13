@@ -1,0 +1,93 @@
+\section{Step 2: Why is the baseline slow?}
+\label{sec:slow}
+\stepbar{2}
+
+The model fits, so we first ran it in the simplest way. Hugging Face Transformers can place a large model on
+several GPUs automatically: the first layers go on GPU~0, the next layers on GPU~1, and so
+on~\cite{accelerate}. We call this placement a \emph{layer split}, and this configuration (\cfg{HF layer
+split}) is our baseline. It ran without any further work. But one request with a 128K prompt took 105.9~s,
+and a batch of 63\pre\ items of the operational run took more than four hours\pre. Before changing anything,
+we measured where the time goes. We asked three questions.
+
+\subsection{Which phase takes the time?}
+
+By Eq.~\eqref{eq:e2e}, a request is one prefill plus $n_{\mathrm{out}}$ decode steps. Which of the two
+dominates depends on the workload (Figure~\ref{fig:phase}). On the 128K timing workload, with one short
+answer per prompt, prefill takes 96.5 of the 105.9~s, or 91\%. On the 32K operational workload, each prompt
+is answered 17\pre\ times. There decode dominates: 297.9 of 333.8~s, or 89\%, spent in 1,845 decode steps of
+161~ms each. So one and the same baseline needs a faster prefill for the first workload and a faster decode
+step for the second.
+
+\figw{fig_phase_split}{\textbf{The baseline is limited by prefill on one workload and by decode on the
+other.} Share of request time on \cfg{HF layer split}. Top: a 128K prompt with one short answer. Bottom: a
+32K prompt answered 17 times\pre.}{phase}
+
+\subsection{How many GPUs work at the same time?}
+
+In a layer split, a request passes through the GPUs one after another. While one GPU computes its layers,
+the other seven hold their weights and wait (Figure~\ref{fig:layersplit}). So with one request, a GPU can be busy for at most
+\begin{equation}
+u_g \;\le\; \frac{1}{G} \;=\; 12.5\% \quad\text{of the time, for } G=8 .
+\label{eq:onegpu}
+\end{equation}
+This limit follows directly from the sequential order. The Hugging Face documentation states the same
+property: with this placement only one GPU is active at a time~\cite{accelerate}.
+
+\figw{fig_schem_layer_split}{\textbf{A layer split uses one GPU at a time} (Eq.~\ref{eq:onegpu}). The
+request moves from GPU to GPU. The strips below show when each GPU computes.}{layersplit}
+
+To see how close the baseline comes to this limit, we recorded every GPU kernel for one 32K item. In a
+window of 27.97~s, the eight GPUs together spent 12.175~s in compute kernels. That is the work of 0.435
+GPUs, or 5.4\% of the time per GPU, less than half of the 12.5\% limit. Figure~\ref{fig:gaps} shows where the
+rest of the time went, by sorting the idle gaps between kernels by their length. Two groups stand out.
+
+\begin{itemize}[itemsep=0.15em]
+\item \textbf{Long gaps (10~ms or more).} They add up to 154.7 GPU-seconds. These are the seven GPUs waiting
+while one works.
+\item \textbf{Very short gaps (10 to 100~\textmu s).} There are 483,475 of them, and together they take 13.2
+GPU-seconds, more than all compute kernels. Each gap is about $13.2~\text{s}/483{,}475 = 27$~\textmu s long.
+This is the pause between the end of one small kernel and the start of the next one, which the CPU has to
+launch.
+\end{itemize}
+
+\figw{fig_idle_gaps}{\textbf{Idle time on the GPUs, by length of gap,} for one 32K item. Values are summed
+over the eight GPUs. The second runner shown, \cfg{HF pipeline}, is introduced in Step~3: it removes the long
+gaps, but the short launch gaps remain. The dashed line is the total compute time.}{gaps}
+
+So the baseline loses time in two ways. The GPUs wait for each other, and the GPU that is working spends as
+much time between its kernels as inside them.
+
+\subsection{How far is a decode step from the hardware limit?}
+
+A decode step must at least read the weights that the token uses. Reading is limited by the memory bandwidth
+$B$ of the GPU, in bytes per second. With $\Nact$ active parameters in BF16 (2 bytes each) and $G$ GPUs
+sharing the read, one step takes at least
+\begin{equation}
+t_{\text{step}} \;\ge\; \frac{2\,\Nact}{G\,B} .
+\label{eq:floor}
+\end{equation}
+This is the memory-bandwidth limit that Pope et al.\ and Erdil use to bound decode
+speed~\cite{pope2023,erdil2025}. It is a loose lower bound, because it leaves out attention, cache reads and
+communication between GPUs.
+
+\begin{example}
+$\Nact = 10^{10}$ parameters are $2\times10^{10}$ bytes. One A100 reads
+$1.555\times10^{12}$ bytes per second. So one GPU needs at least $2\times10^{10}/1.555\times10^{12}=12.9$~ms
+per step, and eight GPUs sharing the read need at least 1.6~ms.
+\end{example}
+
+The baseline needs 161~ms per decode step at 32K context, which is 12.5 times the one-GPU bound
+(Figure~\ref{fig:decodestep}). The tensor-parallel engine of Step~3 reaches 9.8~ms. This is below the
+one-GPU bound, which is possible because eight GPUs share the read.
+
+\figw{fig_decode_step}{\textbf{One decode step, from the baseline to the tuned engine,} against the time
+needed to read the active weights (Eq.~\ref{eq:floor}). The rows use two definitions, as measured: time per
+output token and time per forward pass. The middle rows are explained in Steps~4 and~8.}{decodestep}
+
+\begin{takeaway}{Step 2, answer.}
+The baseline is slow because of how the work is scheduled. Only one GPU works at a time, and the GPU that
+works loses as much time between kernels as inside them. The model and the hardware are not the limit: a
+decode step takes 12.5 times as long as reading its weights.
+\textbf{Next.} We make all GPUs work at the same time (Step~3). The launch gaps between kernels return in
+Step~4.
+\end{takeaway}

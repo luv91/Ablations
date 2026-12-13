@@ -1,0 +1,144 @@
+\section{Step 5: Choose the prefill chunk size}
+\label{sec:chunk}
+\stepbar{5}
+
+Prefill now takes 10.60 of the 11.05~s. The engine does not read a long prompt in one piece. It reads $c$
+tokens per step, then the next $c$ tokens, and so on. This is called \emph{chunked prefill}~\cite{sarathi},
+and $c$ is the chunk size. The default in our setup was 2,048\pre\ tokens.
+
+Small chunks have a purpose. On a server with many short requests, they keep one long prompt from blocking
+everyone else~\cite{sarathi}. Our workload is one long prompt at a time, so this reason does not apply. The
+question for us is what one chunk costs.
+
+\subsection{What one chunk costs}
+
+\paragraph{Every chunk reads all the weights again.}
+A token uses 8 of the 256 experts. A chunk of 2,048 tokens then sends about $2{,}048\times8/256=64$
+tokens to each expert, so in practice every chunk uses every expert. The engine then has to read the
+complete weights once per chunk. At the full memory bandwidth $B$ of the $G$ GPUs this takes
+\begin{equation}
+\frac{W}{G\,B} \;=\; \frac{250.2\times10^{9}\ \text{bytes}}{8\times1.555\times10^{12}\ \text{bytes/s}} \;=\; 20~\text{ms per chunk},
+\label{eq:stream}
+\end{equation}
+before any arithmetic is done. This is our own bound. It uses the same reasoning as Eq.~\eqref{eq:floor}:
+data cannot be read faster than the memory bandwidth allows.
+
+\begin{example}
+A 128K prompt in chunks of 2K is 64 chunks, so reading the weights costs at least
+$64\times20~\text{ms}=1.3$~s. In chunks of 16K it is 8 chunks and 0.16~s.
+\end{example}
+
+\paragraph{Small chunks are limited by memory, large chunks by arithmetic.}
+The roofline model~\cite{roofline} gives a second view of the same cost, and Yuan et al.\ apply it to
+language models~\cite{yuan2024}. A GPU has a peak arithmetic rate $P$ (operations per second) and a memory
+bandwidth $B$ (bytes per second). A piece of work has an \emph{arithmetic intensity} $I$: the number of
+operations it does per byte it reads. The model says that the work runs at a rate of at most
+$\min(P,\ B\cdot I)$. Work with $I$ below $I^{*}=P/B$ is limited by memory, and work above it is limited by
+arithmetic.
+
+For a chunk of $c$ tokens we can write down $I$. The chunk does at least $2\,\Nact\,c$ operations, and it
+reads $2\,\Ntot$ bytes of weights, where $\Ntot$ is the total and $\Nact$ the active parameter count. So
+\begin{equation}
+I(c) \;=\; c\,\frac{\Nact}{\Ntot},
+\qquad
+I^{*} \;=\; \frac{P}{B},
+\qquad
+c^{*} \;=\; I^{*}\,\frac{\Ntot}{\Nact} .
+\label{eq:intensity}
+\end{equation}
+Here $c^{*}$ is the chunk size at which the limit changes from memory to arithmetic. The factor
+$\Nact/\Ntot$ is our addition for MoE models.
+
+\begin{example}
+For the A100, $I^{*}=312/1.555=201$ operations per byte. In a dense model all parameters are
+active, so $\Nact/\Ntot=1$ and any chunk above 201 tokens is limited by arithmetic. In this MoE model
+$\Nact/\Ntot=10/122=0.082$, so $c^{*}=201/0.082\approx2{,}450$ tokens. The default chunk of 2,048 tokens has
+$I=168$, which is below 201. At the default, prefill is limited by reading weights
+(Figure~\ref{fig:roofline}).
+\end{example}
+
+\figw{fig_roofline}{\textbf{Roofline for one A100 and for eight.} Points are lower bounds that count only the
+weights. The 2K chunk lies in the memory-limited part, left of the ridge. Even the tuned configuration
+reaches 15\% of the eight-GPU roof on this bound; attention, cache reads and communication are not counted
+here.}{roofline}
+
+\paragraph{A model with two numbers.}
+Both views say the same thing: each chunk has a fixed cost, so the time should fall as the number of chunks
+$T/c$ falls. The simplest model with this behaviour is
+\begin{equation}
+\mathrm{TTFT}(c) \;\approx\; t_{\infty} \;+\; o\cdot\frac{T}{c} ,
+\label{eq:chunkfit}
+\end{equation}
+where $t_{\infty}$ is the time that does not depend on the chunk size, $o$ is the fixed cost of one chunk,
+and $T$ is the prompt length. This model is ours, and we fit its two numbers to the measurements below.
+Figure~\ref{fig:chunkidea} shows the idea.
+
+\figw{fig_schem_chunks}{\textbf{Why a larger chunk is faster} (Eq.~\ref{eq:chunkfit}). The work on the prompt
+itself is the same for any chunk size. Each chunk adds a fixed cost, and 16K chunks need 8 passes instead of
+64.}{chunkidea}
+
+\subsection{What we measured}
+
+Time to first token fell from 10.60~s with 2K chunks to 8.30~s, 7.10~s and 6.78~s with 4K, 8K and 16K chunks
+(Figure~\ref{fig:chunkttft}). A least-squares fit of Eq.~\eqref{eq:chunkfit} to these four points gives
+$t_\infty=6.10$~s and $o=70$~ms per chunk, with errors of at most 0.12~s.
+
+\begin{example}
+A 128K prompt costs about 6.1~s however it is cut. With 2K chunks it is 64 chunks, which add
+$64\times70~\text{ms}=4.5$~s, for a total of 10.6~s (measured 10.60~s). With 16K chunks it is 8 chunks,
+which add 0.6~s, for a total of 6.7~s (measured 6.78~s). Of the 70~ms per chunk, at least 20~ms are the
+reading of the weights (Eq.~\ref{eq:stream}).
+\end{example}
+
+The fit describes four medians with two numbers and has no intervals. We use it to explain the
+measurements, not to predict other systems.
+
+\figw{fig_chunk_ttft}{\textbf{Time to first token against chunk size,} 128K prompts. The grey curve is
+Eq.~\eqref{eq:chunkfit} fitted to the four measured points. A 32K chunk was not timed, because with it a
+256K prompt no longer fits.}{chunkttft}
+
+\paragraph{Where to stop.}
+A larger chunk needs more working memory per step, the part $A_g$ of Eq.~\eqref{eq:mem}. With 32K chunks the
+engine no longer had room for a 256K prompt, which breaks Limit~2 of Eq.~\eqref{eq:problem}. The fit tells
+us how much we give up by stopping at 16K: it predicts 6.4~s for 32K chunks, against the 6.78~s measured at
+16K. So 16K costs at most 0.4~s and keeps the longest prompt.
+
+\paragraph{Result.}
+With 16K chunks the request takes 0.655\x\ [0.648, 0.659] the time it took with 2K chunks, a cut of 34.5\%.
+This is the tuned configuration, \cfg{TP8-16K}: 7.23~s per request, 14.89\x\ [14.81, 14.92] faster than the
+baseline.
+
+\paragraph{Accuracy check.}
+The chunk size changes the order of the floating-point operations, and it leaves the weights as they are. So
+we expected the answers to stay the same, and we checked this three times. No correct answer became wrong on
+180 items, on 360\pre\ items, or on all 1,008 items. On the 1,008 items, three wrong answers became correct
+(958 fully correct against 955). The mean score changed by $+0.30$ points [0.00\pre, 0.69]. We read this as
+no loss, and not as a gain from the chunk size.
+
+\paragraph{A consequence for comparing engines.}
+We also ran a second engine, SGLang~\cite{sglang}, with its default chunk of 4K tokens. It took 1.183\x\
+[1.179, 1.189] the time of \cfg{TP8-16K}: 8.59~s against 7.23~s. This does not rank the two engines. vLLM
+with a 4K chunk took 8.68~s in our chunk sweep, within 1\% of SGLang. The gap between the engines is the gap
+between their chunk sizes. Two engines should be compared at the same chunk size.
+
+\begin{card}{Ablation C: prefill chunk size}
+\begin{cardrows}
+Question & How many prompt tokens should the engine read per step? \\
+We changed & The chunk size: 2K, 4K, 8K, 16K tokens. 32K was tried. \\
+Kept fixed & vLLM, tensor parallelism over 8 GPUs, BF16, kernels, items. \\
+Expected & Each chunk reads 233~GiB of weights again and has a fixed cost
+(Eqs.~\ref{eq:stream}--\ref{eq:chunkfit}). So the time should fall with the number of chunks and level off
+when there are few. Larger chunks need more working memory. \\
+Measured & Time to first token: 10.60, 8.30, 7.10, 6.78~s. Request time at 16K: 0.655\x\ [0.648, 0.659], and
+0.654\x\ [0.646, 0.658] in the run on 1,008 items. With 32K chunks a 256K prompt did not fit. \\
+Accuracy & No \rtw\ change on 180, 360\pre\ and 1,008 items. Three \wtr\ on 1,008 items. \\
+Decision & 16K chunks. This is \cfg{TP8-16K}. \\
+\end{cardrows}
+\end{card}
+
+\begin{takeaway}{Step 5, answer.}
+With 16K chunks a 128K request takes 7.23~s instead of 11.05~s, and no correct answer was lost on 1,008
+items. Memory sets the upper end: with 32K chunks the longest prompt no longer fits.
+\textbf{Next.} All changes so far left the weights as they are. The usual advice for a model that is too
+large is to store it with fewer bits. We test whether this helps further (Step~6).
+\end{takeaway}

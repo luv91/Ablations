@@ -1,0 +1,180 @@
+\section{Step 3: Use all GPUs at the same time}
+\label{sec:parallel}
+\stepbar{3}
+
+Step~2 showed that the baseline keeps one GPU busy at a time. This step asks how all eight GPUs can work on
+one request together. We first explain the options, then test two of them.
+
+\subsection{Three ways to split a model across GPUs}
+
+\begin{itemize}[itemsep=0.2em]
+\item \textbf{Layer split.} Consecutive layers sit on consecutive GPUs, and one GPU works at a time. This is
+the baseline.
+\item \textbf{Pipeline}~\cite{gpipe}. The layers stay where they are, but the prompt is cut into chunks. As
+soon as GPU~0 has passed chunk~1 on to GPU~1, it starts chunk~2. Several GPUs then work at the same moment,
+each on a different chunk.
+\item \textbf{Tensor parallelism}~\cite{megatron}. Every weight matrix is split across all GPUs. All GPUs
+work on every token and exchange partial results in every layer.
+\end{itemize}
+A fourth option, expert parallelism, places whole experts on different GPUs~\cite{deepspeedmoe}. We test it
+in Step~8. The figures call a way of splitting the model a \emph{layout}.
+
+Figure~\ref{fig:threelayouts} compares the three splits on an idealized prompt of eight chunks, where every
+chunk takes one time slot on every GPU. The layer split needs 64 slots. The pipeline needs 15. Tensor
+parallelism needs 8 at best, because all eight GPUs share each chunk.
+
+\figw{fig_schem_three_layouts}{\textbf{The same work under three splits,} if every chunk took one time slot
+per GPU. Each row is one GPU and each coloured cell is one chunk being processed. Real engines stay below
+these ideal numbers; the rest of this step measures by how much.}{threelayouts}
+
+We tried the pipeline first, because it keeps the Hugging Face code and can reproduce the baseline's output
+exactly.
+
+\subsection{What a pipeline can give at best}
+
+Suppose a prompt is cut into $C$ chunks and the model into $S$ stages, one per GPU, and every chunk costs one
+time slot on every stage. Without overlap this takes $C\,S$ slots. With overlap, the last chunk starts after
+$C-1$ slots and then needs $S$ more, so the whole prompt takes $C+S-1$ slots. This gives
+\begin{equation}
+\text{speedup} \;\le\; \frac{C\,S}{C+S-1},
+\qquad
+\text{busy share of one GPU} \;\le\; \frac{C}{C+S-1}.
+\label{eq:pipebound}
+\end{equation}
+This is the classical speedup of a linear pipeline from computer architecture~\cite{hwang1993}.
+
+\begin{example}
+For $C=8$ chunks and $S=8$ GPUs, the speedup is at most $64/15=4.27$\x, and each GPU is busy
+at most $8/15=53.3\%$ of the time. These are the 64 and 15 slots of Figure~\ref{fig:threelayouts}.
+\end{example}
+
+We measured less: prefill became 2.84\x\ faster over 60 items, and a GPU was busy 36.9\pre\% of the time on
+average. The next subsection explains the difference.
+
+\subsection{Why the pipeline stays below this limit}
+
+Eq.~\eqref{eq:pipebound} assumes that every chunk costs the same. For a long prompt this is not true. In a
+full-attention layer, each chunk attends to all chunks before it, so later chunks cost more.
+Figure~\ref{fig:timeline} shows this in the trace of one request: the bars get longer from left to right.
+
+\figw{fig_pipeline_timeline}{\textbf{One 128K request on the pipeline}\pre. Each row is one GPU, and its
+eight bars are prompt chunks 1 to 8. The number in brackets is how many full-attention layers the GPU holds.
+Dark bars form the longest chain of dependent work (Eq.~\ref{eq:critical}).}{timeline}
+
+The growth is regular (Figure~\ref{fig:chunkgrowth}). The time per chunk rises in a straight line with the
+number of chunks already read. It rises by 0.43~s per chunk on GPUs that hold two full-attention layers and
+by 0.22~s on GPUs that hold one. The ratio of the two is 1.98, so the growth is proportional to the number of
+attention layers on the GPU. On a two-layer GPU the last chunk takes 3.4~s, against 0.38~s for the first.
+
+\figw{fig_chunk_time_growth}{\textbf{Later chunks cost more.} Time one GPU (one stage of the pipeline) spends
+on each of the eight chunks, from the trace in Figure~\ref{fig:timeline}\pre. The lines are means over GPUs
+1, 3, 5, 7 (two full-attention layers) and over GPUs 2, 4, 6 (one layer). GPU~0 also holds one layer and is
+slower; we do not know why.}{chunkgrowth}
+
+\paragraph{The limit with unequal chunks.}
+When chunks cost different amounts, the pipeline is limited by its longest chain of work that has to happen
+in order. Let $\tau_{s,k}$ be the time that GPU $s$ spends on chunk $k$. Pick any GPU $s$. The first chunk
+must travel to it, then it must process all $C$ chunks, and then the last chunk must travel through the
+remaining GPUs. The prefill cannot be shorter than this chain, for any $s$:
+\begin{equation}
+T_{\text{pipe}} \;\ge\; \max_{s}\ \Bigl[\ \underbrace{\sum_{j<s}\tau_{j,1}}_{\text{chunk 1 reaches GPU } s}
+\;+\; \underbrace{\sum_{k=1}^{C}\tau_{s,k}}_{\text{GPU } s \text{ does all chunks}}
+\;+\; \underbrace{\sum_{j>s}\tau_{j,C}}_{\text{last chunk finishes}}\ \Bigr].
+\label{eq:critical}
+\end{equation}
+In scheduling theory this is the critical-path bound of a flow shop: the finishing time equals the longest
+path through the grid of jobs and machines~\cite{pinedo}. We apply it to our trace. With equal costs it
+gives back the $C+S-1$ slots of Eq.~\eqref{eq:pipebound}.
+
+\begin{example}
+For the traced request, the longest chain goes through GPU~1: $0.35$~s for chunk~1 to arrive,
+$15.07$~s for GPU~1 to process all eight chunks, and $15.86$~s for chunk~8 to pass through GPUs 2 to 7. The
+sum is 31.3~s. The measured prefill was 31.6~s, so the pipeline ran within 1\% of its limit. The eight GPUs
+did 98.4~s of work in total. So the best possible speedup for this request was $98.4/31.3=3.15$\x,
+and not 4.27\x.
+\end{example}
+
+So the pipeline was not badly implemented. It reached what its structure allows
+(Figure~\ref{fig:pipebound}). Two changes would raise the limit. One is to give every GPU the same number
+of attention layers, which is impossible with 12 such layers on 8 GPUs. The other is to let several GPUs work
+on the same chunk, and this is what tensor parallelism does.
+
+\figw{fig_pipeline_bound}{\textbf{What a pipeline could and did deliver.} The curve is
+Eq.~\eqref{eq:pipebound} for eight GPUs. At eight chunks the ideal limit is 4.27\x, the limit with the
+measured chunk costs is 3.15\x\ (Eq.~\ref{eq:critical}), and the measured prefill speedup is
+2.84\x.}{pipebound}
+
+The same effect is visible from the side of the GPUs. GPUs with two attention layers are busy about 43\% of
+the prefill time, and GPUs with one layer about 27\% (Figures~\ref{fig:busybound} and~\ref{fig:busygpu}).
+The fast GPUs wait for the slow ones.
+
+\figw{fig_busy_vs_bound}{\textbf{How busy the pipeline keeps a GPU,} against the limit of
+Eq.~\eqref{eq:pipebound}. Mean over 60 items at 128K\pre.}{busybound}
+
+\figw{fig_busy_per_gpu}{\textbf{Busy share of each GPU in the pipeline}\pre. In prefill, GPUs with two
+full-attention layers are busiest. In decode, every GPU is at the 1/8 limit of Eq.~\eqref{eq:onegpu}. The
+asterisk marks a stall of GPU~0 on the last chunk, seen on 10 of 60 items\pre.}{busygpu}
+
+\subsection{The pipeline does not help when one sequence is decoded}
+
+A pipeline gains by working on several chunks at once. In decode there is only one new token at a time, so
+there is nothing to overlap. The token still has to visit the eight GPUs in order
+(Figure~\ref{fig:staircase}). Each GPU works for about 17~ms and then waits for the other seven. Eight
+visits make one token every 139~ms, and each GPU is busy $17/139=12.2\%$ of the time, just under the 12.5\%
+limit of Eq.~\eqref{eq:onegpu}. Decode was 1.07\x\ faster than on the baseline, which means it was
+unchanged. A pipeline helps decode only when several sequences are decoded together; we use this in Step~8.
+
+\figw{fig_decode_staircase}{\textbf{Decode on the pipeline: one GPU after another.} A window of 0.9~s from
+the request of Figure~\ref{fig:timeline}\pre.}{staircase}
+
+\subsection{A warning about the utilization reading}
+
+While we tuned the pipeline we watched \texttt{nvidia-smi}, the standard tool that reports GPU utilization.
+It showed 91\% on the pipeline, up from 5.5\% on the baseline. The kernel profile tells a different story
+(Figure~\ref{fig:smi}). The GPUs did the same amount of computation as on the baseline, 12.3 against 12.2
+GPU-seconds. But 96.8\% of their kernel time was spent in send and receive kernels of NCCL, NVIDIA's library
+for communication between GPUs, and these kernels were waiting for the neighbouring GPU. The utilization
+reading says that some kernel is running. It does not say that the kernel computes.
+
+\figw{fig_utilization_counter}{\textbf{Utilization reading against time spent computing,} for one profiled
+32K item. On the pipeline the reading is 91.4\%, while compute kernels fill 3.0\% of the
+time.}{smi}
+
+\subsection{Tensor parallelism}
+
+The pipeline made requests 2.37\x\ faster and kept the exact output, but it cannot go beyond its limit. So we
+moved to vLLM, an engine built around tensor parallelism, with every layer split across all eight
+GPUs. This is the configuration \cfg{TP8-2K}. On the same 20 items it was 9.77\x\ [9.55, 9.78] faster than
+the baseline: 11.05~s against 105.9~s per request. This comparison changes the engine, its kernels and the
+split at once. So 9.77\x\ is the gain of the whole system, and we cannot say how much of it comes from
+tensor parallelism alone.
+
+\paragraph{Accuracy check.}
+The pipeline produced exactly the same output tokens as the baseline on 60 of 60 items. \cfg{TP8-2K} produced
+different tokens, which is expected from a different engine. Its mean score on 60 items was the same as the
+baseline's, and no item changed between correct and wrong\pre.
+
+\begin{card}{Ablation A: how the model is split across the GPUs}
+\begin{cardrows}
+Question & Can the eight GPUs work on one request at the same time? \\
+We changed & The split: layer split (\cfg{HF layer split}); the same layers as a pipeline of 8 stages over 8
+prompt chunks (\cfg{HF pipeline}); every layer split across all 8 GPUs (\cfg{TP8-2K}, vLLM). \\
+Kept fixed & Model, BF16 weights, 8 GPUs, one request at a time, 128K prompts. The change to vLLM also
+changes the engine and its kernels. \\
+Expected & Layer split: each GPU busy at most 1/8 of the time (Eq.~\ref{eq:onegpu}). Pipeline: at most
+4.27\x\ (Eq.~\ref{eq:pipebound}). Tensor parallelism: no such limit. \\
+Measured & Pipeline: 2.37\x\ [2.29, 2.44] on execution time and 2.22\x\ [2.16, 2.29] on the full time per
+item (ratios of total times, 60 items). \cfg{TP8-2K}: 9.77\x\ [9.55, 9.78] (20 items, paired). \\
+Accuracy & Pipeline: identical output tokens on 60 of 60 items. \cfg{TP8-2K}: same mean score on 60 items, no
+item changed correctness\pre. \\
+Decision & \cfg{TP8-2K} becomes the reference. The pipeline stays useful where the exact output of the
+Hugging Face runner is required. \\
+\end{cardrows}
+\end{card}
+
+\begin{takeaway}{Step 3, answer.}
+With tensor parallelism all eight GPUs work on every token, and a 128K request goes from 105.9~s to 11.05~s.
+A pipeline reaches 2.37\x\ and keeps the exact output, but its structure limits it to about 3\x\ here.
+\textbf{Next.} \cfg{TP8-2K} is fast with its default settings. Before tuning it, we check which of these
+defaults the speed depends on (Step~4).
+\end{takeaway}
