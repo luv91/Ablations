@@ -1,6 +1,10 @@
-# Raw phone photos of the source documents (about 5 GB). They stay on this machine only.
+# Local-only working files: phone photos (about 1.5 GB), reconstructions and sources.
+# Only the published website in G1B/ goes to GitHub.
+G1B/working_files/
+G1B/README.md
+
+# Raw phone photos of the G1 documents (about 3.7 GB).
 G1_Images/
-G1B_ablation_Images_2_docs/
 
 .DS_Store
 __MACOSX/

@@ -9,7 +9,7 @@ The site is served by GitHub Pages at **https://luv91.github.io/Ablations/**.
 
 ## G1B: Big Model, Fixed GPUs
 
-How to make it fit, make it fast, and keep it accurate. A deployment study of a 122B mixture-of-experts
+By Luv Verma, PhD. How to make it fit, make it fast, and keep it accurate. A deployment study of a 122B mixture-of-experts
 model on eight A100 40GB GPUs: from 105.9 s to 7.23 s per request, with the same weights.
 
 [![Big Model, Fixed GPUs: the film](G1B/film/film_teaser.gif)](https://luv91.github.io/Ablations/G1B/#film)
