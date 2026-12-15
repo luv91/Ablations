@@ -8,3 +8,6 @@ G1_Images/
 
 .DS_Store
 __MACOSX/
+
+# G1 is a separate study. Keep it local.
+G1_reconstructed/
