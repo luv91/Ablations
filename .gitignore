@@ -1,6 +1,7 @@
 # Local-only working files: phone photos (about 1.5 GB), reconstructions and sources.
 # Only the published website in G1B/ goes to GitHub.
 G1B/working_files/
+G1B/final_arXiv_submission/
 G1B/README.md
 
 # Raw phone photos of the G1 documents (about 3.7 GB).
